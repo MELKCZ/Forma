@@ -1,0 +1,17 @@
+{
+  "name": "forma-workspace",
+  "private": true,
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p apps/mobile",
+    "test": "node --experimental-strip-types --test tests/*.test.mjs",
+    "android": "npm run android -w apps/mobile"
+  },
+  "devDependencies": {
+    "typescript": "~6.0.3",
+    "@types/react": "~19.2.2"
+  }
+}

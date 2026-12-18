@@ -1,0 +1,16 @@
+node_modules/
+.expo/
+android/
+ios/
+dist/
+*.apk
+*.aab
+*.jks
+*.keystore
+*.db*
+*.log
+.env*
+.local/
+research_notes/
+reports/
+docs/03-environment-setup.md
