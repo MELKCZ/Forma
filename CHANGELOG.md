@@ -2,6 +2,25 @@
 
 Všechny významné změny v aplikaci **Forma** jsou zaznamenávány v tomto souboru.
 
+## [0.5.2] - 2026-12-20
+
+### Přidáno
+- **Automatická synchronizace cviků ve společném tréninku (`packages/domain/liveSession.ts`, `ActiveWorkoutModal.tsx`)**:
+  - Nové cviky přidané hostitelem nebo připojeným parťákem se každých ~3,5 s automaticky přidají přímo do tvého probíhajícího tréninku bez nutnosti otevírat menu `Parťáci` a ručně klikat `+ Přidat mně`.
+  - Na kartě cviku se zobrazí štítek `Přidal <jméno>` a při synchronizaci krátké potvrzovací upozornění.
+  - Pokud cvik ručně odebereš, zapamatuje se v `liveDismissedMoves` a sám se znovu nevrátí (z `Parťáci` ho lze vrátit tlačítkem `+ Znovu přidat`).
+
+### Opraveno
+- **Zobrazování tréninků z druhého mobilu ve feedu (`cloud.ts`, `Social.tsx`, `Gym.tsx`, `Shell.tsx`)**:
+  - Přidán `authedRestFetch` s automatickým obnovením session při `401`, sanitizací hodnot před zápisem do `public_workouts` (např. `duration_min` v limitu 1–720) a auto-opravou FK chyby `23503`.
+  - Dotazy `fetchCloudFeed` a `listOwnCloudWorkouts` správně filtrují `LIVE` řádky přímo v PostgREST (`or=(category.is.null,category.neq.LIVE)`).
+  - Volba **Kdo uvidí tento trénink?** (`Jen v telefonu` / `Přátelé` / `Veřejné`) přesunuta hned nahoru v okně `Dokončit trénink`, živé společné tréninky výchoze volí `Přátelé`, aplikace si pamatuje poslední volbu a tlačítko uložení jasně ukazuje cílovou viditelnost.
+  - Automatické dosynchronizování dosud nenahraných tréninků označených `Přátelé` / `Veřejné`, 2min ochranná lhůta před čištěním a 1-klikové tlačítko **Sdílet přátelům** na vlastních kartách ve feedu.
+  - Feed se obnovuje při přepnutí na záložku `Přátelé` i návratu do aplikace a při chybě sítě zobrazí čitelnou hlášku s tlačítkem **Zkusit**.
+
+### Testy
+- Doplněny unit testy v `tests/live_session.test.mjs` pro `mergeAutoSyncedPartnerMoves`.
+
 ## [0.5.1] - 2026-12-20
 
 ### Opraveno

@@ -289,3 +289,36 @@ export function filterPendingWorkoutInvites<T extends LiveWorkoutRowLite>({
   }
   return out;
 }
+
+export function mergeAutoSyncedPartnerMoves({
+  myUserId,
+  currentMoves,
+  participants,
+  dismissedMoves = [],
+}: {
+  myUserId: string;
+  currentMoves: readonly string[];
+  participants: readonly LiveParticipantView[];
+  dismissedMoves?: readonly string[];
+}): { mergedMoves: string[]; addedMoves: { name: string; byName: string }[] } {
+  const seen = new Set(currentMoves.map((m) => m.trim().toLowerCase()).filter(Boolean));
+  const dismissed = new Set(dismissedMoves.map((m) => m.trim().toLowerCase()).filter(Boolean));
+  const mergedMoves = [...currentMoves];
+  const addedMoves: { name: string; byName: string }[] = [];
+
+  for (const p of participants) {
+    if (p.userId === myUserId) continue;
+    if (p.status !== 'host' && p.status !== 'joined') continue;
+    for (const mv of p.moves) {
+      const clean = (mv.name ?? '').trim();
+      if (!clean || clean.length > 96) continue;
+      const low = clean.toLowerCase();
+      if (seen.has(low) || dismissed.has(low)) continue;
+      seen.add(low);
+      mergedMoves.push(clean);
+      addedMoves.push({ name: clean, byName: p.displayName || 'Parťák' });
+    }
+  }
+
+  return { mergedMoves, addedMoves };
+}

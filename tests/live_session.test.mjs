@@ -8,6 +8,7 @@ import {
   encodeLiveSignal,
   extractCleanLiveMoves,
   filterPendingWorkoutInvites,
+  mergeAutoSyncedPartnerMoves,
   parseLiveMoveLine,
   resolveLiveRoomId,
 } from '../packages/domain/liveSession.ts';
@@ -160,4 +161,77 @@ test('filterPendingWorkoutInvites excludes declined, joined, own, and already-ac
   assert.equal(pending.length, 1);
   assert.equal(pending[0].workout.id, 'w-pending');
   assert.deepEqual(pending[0].cleanMoves, ['Bench Press']);
+});
+
+test('mergeAutoSyncedPartnerMoves adds new moves from host/joined, ignores others, and honors dismissedMoves', () => {
+  const participants = [
+    {
+      userId: 'me',
+      displayName: 'Já',
+      status: 'joined',
+      setsCount: 1,
+      volumeKg: 100,
+      moves: [{ name: 'My Own Move', summary: '' }],
+    },
+    {
+      userId: 'host',
+      displayName: 'Melk',
+      status: 'host',
+      setsCount: 2,
+      volumeKg: 200,
+      moves: [
+        { name: 'Bench Press', summary: '80×8' },
+        { name: 'Incline DB Press', summary: '24×2 ×10' },
+        { name: 'Removed By Me', summary: '' },
+      ],
+    },
+    {
+      userId: 'friend-live',
+      displayName: 'Karel',
+      status: 'joined',
+      setsCount: 1,
+      volumeKg: 80,
+      moves: [
+        { name: 'incline db press', summary: '20×2 ×10' },
+        { name: 'Cable Fly', summary: '15×12' },
+      ],
+    },
+    {
+      userId: 'friend-invited',
+      displayName: 'Pepa',
+      status: 'invited',
+      setsCount: 0,
+      volumeKg: 0,
+      moves: [{ name: 'Should Be Ignored', summary: '' }],
+    },
+    {
+      userId: 'friend-left',
+      displayName: 'Jana',
+      status: 'left',
+      setsCount: 1,
+      volumeKg: 50,
+      moves: [{ name: 'Also Ignored', summary: '' }],
+    },
+    {
+      userId: 'friend-declined',
+      displayName: 'Adam',
+      status: 'declined',
+      setsCount: 0,
+      volumeKg: 0,
+      moves: [{ name: 'Declined Ignored', summary: '' }],
+    },
+  ];
+
+  const res = mergeAutoSyncedPartnerMoves({
+    myUserId: 'me',
+    currentMoves: ['bench press'],
+    participants,
+    dismissedMoves: ['removed by me'],
+  });
+
+  assert.deepEqual(res.mergedMoves, ['bench press', 'Incline DB Press', 'Cable Fly']);
+  assert.deepEqual(res.addedMoves, [
+    { name: 'Incline DB Press', byName: 'Melk' },
+    { name: 'Cable Fly', byName: 'Karel' },
+  ]);
 });

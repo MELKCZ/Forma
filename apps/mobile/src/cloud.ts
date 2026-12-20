@@ -386,6 +386,28 @@ function isHttpStatus(err: unknown, code: number): boolean {
   return Boolean(err && typeof err === 'object' && (err as { status?: number }).status === code);
 }
 
+async function authedRestFetch<T>(path: string, init?: RequestInit, requireAuth = true): Promise<T> {
+  let session = await refreshCloudSession();
+  if (requireAuth && !session) {
+    throw Error('Nejsi přihlášen ke cloudu.');
+  }
+  try {
+    return await restFetch<T>(path, init, session?.access_token);
+  } catch (err) {
+    if (session && isHttpStatus(err, 401)) {
+      const refreshed = await refreshCloudSession(true);
+      if (refreshed?.access_token) {
+        session = refreshed;
+        return await restFetch<T>(path, init, refreshed.access_token);
+      }
+      if (requireAuth) {
+        throw Error('Přihlášení vypršelo — přihlas se znovu v Nastavení → Účet.');
+      }
+    }
+    throw err;
+  }
+}
+
 export async function searchProfilesByHandle(handleQuery: string): Promise<PublicProfile[]> {
   if (!isCloudConfigured()) return [];
   const clean = handleQuery.trim().toLowerCase().replace(/^@+/, '').replace(/[^a-z0-9_]/g, '');
@@ -544,18 +566,61 @@ export async function ensureOwnProfileSynced(
 export async function publishWorkoutToCloud(payload: CloudWorkoutPayload): Promise<string> {
   const session = await refreshCloudSession();
   if (!session) throw Error('Nejsi přihlášen ke cloudu.');
-  const rows = await restFetch<{ id: string }[]>(
-    'public_workouts',
-    {
+
+  const safeTitle = (payload.title || 'Trénink').trim().slice(0, 96) || 'Trénink';
+  const safeDuration =
+    typeof payload.duration_min === 'number' && Number.isFinite(payload.duration_min)
+      ? Math.max(1, Math.min(720, Math.round(payload.duration_min)))
+      : undefined;
+  const safeDifficultyNum =
+    typeof payload.difficulty_num === 'number' && Number.isFinite(payload.difficulty_num)
+      ? Math.max(1, Math.min(10, Math.round(payload.difficulty_num)))
+      : undefined;
+  const safeText =
+    typeof payload.public_text === 'string' && payload.public_text.trim()
+      ? payload.public_text.trim().slice(0, 2000)
+      : undefined;
+  const body = {
+    title: safeTitle,
+    day: payload.day,
+    ...(safeDuration !== undefined ? { duration_min: safeDuration } : {}),
+    volume_kg: Math.max(0, Math.round(payload.volume_kg || 0)),
+    sets_count: Math.max(0, Math.round(payload.sets_count || 0)),
+    ...(payload.category ? { category: payload.category } : {}),
+    ...(payload.difficulty ? { difficulty: payload.difficulty } : {}),
+    ...(safeDifficultyNum !== undefined ? { difficulty_num: safeDifficultyNum } : {}),
+    ...(safeText !== undefined ? { public_text: safeText } : {}),
+    moves_json: Array.isArray(payload.moves_json) ? payload.moves_json : [],
+    visibility: payload.visibility === 'public' ? 'public' : 'friends',
+    author_id: session.user_id,
+  };
+
+  const send = () =>
+    authedRestFetch<{ id: string }[]>('public_workouts', {
       method: 'POST',
       headers: { Prefer: 'return=representation' },
-      body: JSON.stringify({
-        ...payload,
-        author_id: session.user_id,
-      }),
-    },
-    session.access_token,
-  );
+      body: JSON.stringify(body),
+    });
+
+  let rows: { id: string }[];
+  try {
+    rows = await send();
+  } catch (err) {
+    const errBody = String((err as { body?: string })?.body ?? '');
+    if (isHttpStatus(err, 409) && (errBody.includes('23503') || errBody.includes('public_profiles'))) {
+      await ensureOwnProfileSynced({
+        handle: normalizeCloudHandle(session.email, session.user_id),
+        display_name: session.email?.split('@')[0]?.slice(0, 48) || 'Atlet',
+        bio: '',
+        avatar_style: 'ice',
+        level: 1,
+        rarity_summary: {},
+      });
+      rows = await send();
+    } else {
+      throw err;
+    }
+  }
   void pruneOwnCloudPhotos(72, 5).catch(() => {});
   return rows?.[0]?.id ?? '';
 }
@@ -564,20 +629,18 @@ export async function listOwnCloudWorkouts(limit = 40): Promise<CloudWorkoutReco
   if (!isCloudConfigured()) return [];
   const session = await refreshCloudSession();
   if (!session) return [];
-  return restFetch<CloudWorkoutRecord[]>(
-    `public_workouts?author_id=eq.${encodeURIComponent(session.user_id)}&category=neq.LIVE&order=created_at.desc&limit=${Math.min(60, Math.max(1, limit))}`,
+  return authedRestFetch<CloudWorkoutRecord[]>(
+    `public_workouts?author_id=eq.${encodeURIComponent(session.user_id)}&or=(category.is.null,category.neq.LIVE)&order=created_at.desc&limit=${Math.min(60, Math.max(1, limit))}`,
     { method: 'GET' },
-    session.access_token,
   );
 }
 
 export async function deleteCloudWorkoutsByMatch(day: string, title: string): Promise<void> {
   const session = await refreshCloudSession();
   if (!session || !day || !title) return;
-  await restFetch(
+  await authedRestFetch(
     `public_workouts?author_id=eq.${encodeURIComponent(session.user_id)}&day=eq.${encodeURIComponent(day)}&title=eq.${encodeURIComponent(title)}`,
     { method: 'DELETE' },
-    session.access_token,
   );
 }
 
@@ -638,13 +701,12 @@ export async function pruneOwnCloudPhotos(maxAgeHours = 72, keepNewest = 5): Pro
   return stripped;
 }
 
-export async function fetchCloudFeed(limit = 30): Promise<CloudWorkoutRecord[]> {
+export async function fetchCloudFeed(limit = 50): Promise<CloudWorkoutRecord[]> {
   if (!isCloudConfigured()) return [];
-  const session = await refreshCloudSession();
-  return restFetch<CloudWorkoutRecord[]>(
-    `public_workouts?order=created_at.desc&limit=${Math.min(50, Math.max(1, limit))}`,
+  return authedRestFetch<CloudWorkoutRecord[]>(
+    `public_workouts?or=(category.is.null,category.neq.LIVE)&order=created_at.desc&limit=${Math.min(50, Math.max(1, limit))}`,
     { method: 'GET' },
-    session?.access_token,
+    false,
   );
 }
 
@@ -708,10 +770,9 @@ export async function sendFriendRequest(
 export async function listFriendships(): Promise<CloudFriendship[]> {
   const session = await refreshCloudSession();
   if (!session) return [];
-  return restFetch<CloudFriendship[]>(
+  return authedRestFetch<CloudFriendship[]>(
     `friendships?or=(requester_id.eq.${session.user_id},addressee_id.eq.${session.user_id})&order=created_at.desc`,
     { method: 'GET' },
-    session.access_token,
   );
 }
 
@@ -719,15 +780,12 @@ export async function respondFriendRequest(
   friendshipId: string,
   status: 'accepted' | 'declined',
 ): Promise<void> {
-  const session = await refreshCloudSession();
-  if (!session) throw Error('Nejsi přihlášen ke cloudu.');
-  await restFetch(
+  await authedRestFetch(
     `friendships?id=eq.${encodeURIComponent(friendshipId)}`,
     {
       method: 'PATCH',
       body: JSON.stringify({ status }),
     },
-    session.access_token,
   );
 }
 
@@ -735,21 +793,17 @@ export async function getProfilesByIds(ids: string[]): Promise<PublicProfile[]> 
   if (!isCloudConfigured() || ids.length === 0) return [];
   const safeIds = ids.map((id) => id.replace(/[^a-zA-Z0-9-]/g, '')).filter(Boolean);
   if (safeIds.length === 0) return [];
-  const session = await refreshCloudSession();
-  return restFetch<PublicProfile[]>(
+  return authedRestFetch<PublicProfile[]>(
     `public_profiles?id=in.(${safeIds.join(',')})&limit=50`,
     { method: 'GET' },
-    session?.access_token,
+    false,
   );
 }
 
 export async function removeFriendship(friendshipId: string): Promise<void> {
-  const session = await refreshCloudSession();
-  if (!session) throw Error('Nejsi přihlášen ke cloudu.');
-  await restFetch(
+  await authedRestFetch(
     `friendships?id=eq.${encodeURIComponent(friendshipId)}`,
     { method: 'DELETE' },
-    session.access_token,
   );
 }
 
@@ -769,11 +823,10 @@ export type CloudReactionRecord = {
 
 export async function fetchCloudComments(workoutId: string): Promise<CloudCommentRecord[]> {
   if (!isCloudConfigured()) return [];
-  const session = await refreshCloudSession();
-  return restFetch<CloudCommentRecord[]>(
+  return authedRestFetch<CloudCommentRecord[]>(
     `workout_comments?workout_id=eq.${encodeURIComponent(workoutId)}&order=created_at.asc&limit=50`,
     { method: 'GET' },
-    session?.access_token,
+    false,
   );
 }
 
@@ -782,25 +835,20 @@ export async function addCloudComment(workoutId: string, body: string): Promise<
   if (!session) throw Error('Nejsi přihlášen ke cloudu.');
   const clean = body.trim().slice(0, 500);
   if (!clean) return;
-  await restFetch(
-    'workout_comments',
-    {
-      method: 'POST',
-      body: JSON.stringify({ workout_id: workoutId, author_id: session.user_id, body: clean }),
-    },
-    session.access_token,
-  );
+  await authedRestFetch('workout_comments', {
+    method: 'POST',
+    body: JSON.stringify({ workout_id: workoutId, author_id: session.user_id, body: clean }),
+  });
 }
 
 export async function fetchCloudReactions(workoutIds: string[]): Promise<CloudReactionRecord[]> {
   if (!isCloudConfigured() || workoutIds.length === 0) return [];
   const safeIds = workoutIds.map((id) => id.replace(/[^a-zA-Z0-9-]/g, '')).filter(Boolean);
   if (safeIds.length === 0) return [];
-  const session = await refreshCloudSession();
-  return restFetch<CloudReactionRecord[]>(
+  return authedRestFetch<CloudReactionRecord[]>(
     `workout_reactions?workout_id=in.(${safeIds.join(',')})&select=workout_id,user_id,kind`,
     { method: 'GET' },
-    session?.access_token,
+    false,
   );
 }
 
@@ -808,21 +856,16 @@ export async function toggleCloudReaction(workoutId: string, currentlyLiked: boo
   const session = await refreshCloudSession();
   if (!session) throw Error('Nejsi přihlášen ke cloudu.');
   if (currentlyLiked) {
-    await restFetch(
+    await authedRestFetch(
       `workout_reactions?workout_id=eq.${encodeURIComponent(workoutId)}&user_id=eq.${encodeURIComponent(session.user_id)}`,
       { method: 'DELETE' },
-      session.access_token,
     );
   } else {
-    await restFetch(
-      'workout_reactions',
-      {
-        method: 'POST',
-        headers: { Prefer: 'resolution=merge-duplicates' },
-        body: JSON.stringify({ workout_id: workoutId, user_id: session.user_id, kind: 'like' }),
-      },
-      session.access_token,
-    );
+    await authedRestFetch('workout_reactions', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates' },
+      body: JSON.stringify({ workout_id: workoutId, user_id: session.user_id, kind: 'like' }),
+    });
   }
 }
 
@@ -833,49 +876,41 @@ export async function upsertLiveCloudWorkout(
   const session = await refreshCloudSession();
   if (!session) throw Error('Nejsi přihlášen ke cloudu.');
   if (existingCloudId) {
-    await restFetch(
-      `public_workouts?id=eq.${encodeURIComponent(existingCloudId)}`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify({
-          title: payload.title,
-          volume_kg: payload.volume_kg,
-          sets_count: payload.sets_count,
-          public_text: payload.public_text,
-          moves_json: payload.moves_json,
-          category: 'LIVE',
-          visibility: 'friends',
-        }),
-      },
-      session.access_token,
-    );
-    return existingCloudId;
-  }
-  const rows = await restFetch<{ id: string }[]>(
-    'public_workouts',
-    {
-      method: 'POST',
-      headers: { Prefer: 'return=representation' },
+    await authedRestFetch(`public_workouts?id=eq.${encodeURIComponent(existingCloudId)}`, {
+      method: 'PATCH',
       body: JSON.stringify({
-        ...payload,
+        title: (payload.title || 'Trénink').trim().slice(0, 96) || 'Trénink',
+        volume_kg: Math.max(0, Math.round(payload.volume_kg || 0)),
+        sets_count: Math.max(0, Math.round(payload.sets_count || 0)),
+        public_text: payload.public_text,
+        moves_json: payload.moves_json,
         category: 'LIVE',
         visibility: 'friends',
-        author_id: session.user_id,
       }),
-    },
-    session.access_token,
-  );
+    });
+    return existingCloudId;
+  }
+  const rows = await authedRestFetch<{ id: string }[]>('public_workouts', {
+    method: 'POST',
+    headers: { Prefer: 'return=representation' },
+    body: JSON.stringify({
+      ...payload,
+      title: (payload.title || 'Trénink').trim().slice(0, 96) || 'Trénink',
+      volume_kg: Math.max(0, Math.round(payload.volume_kg || 0)),
+      sets_count: Math.max(0, Math.round(payload.sets_count || 0)),
+      category: 'LIVE',
+      visibility: 'friends',
+      author_id: session.user_id,
+    }),
+  });
   return rows[0]?.id ?? '';
 }
 
 export async function deleteCloudWorkout(cloudId: string): Promise<void> {
-  const session = await refreshCloudSession();
-  if (!session || !cloudId) return;
-  await restFetch(
-    `public_workouts?id=eq.${encodeURIComponent(cloudId)}`,
-    { method: 'DELETE' },
-    session.access_token,
-  );
+  if (!cloudId) return;
+  await authedRestFetch(`public_workouts?id=eq.${encodeURIComponent(cloudId)}`, {
+    method: 'DELETE',
+  });
 }
 
 export async function fetchLiveFriendWorkouts(): Promise<CloudWorkoutRecord[]> {
@@ -883,10 +918,9 @@ export async function fetchLiveFriendWorkouts(): Promise<CloudWorkoutRecord[]> {
   const session = await refreshCloudSession();
   if (!session) return [];
   const since = new Date(Date.now() - 4 * 3600000).toISOString();
-  return restFetch<CloudWorkoutRecord[]>(
+  return authedRestFetch<CloudWorkoutRecord[]>(
     `public_workouts?category=eq.LIVE&created_at=gte.${encodeURIComponent(since)}&author_id=neq.${encodeURIComponent(session.user_id)}&order=created_at.desc&limit=12`,
     { method: 'GET' },
-    session.access_token,
   );
 }
 
@@ -924,10 +958,9 @@ export async function fetchLiveRoomState(
   }
   const since = new Date(Date.now() - 6 * 3600000).toISOString();
   const [liveRows, rawComments] = await Promise.all([
-    restFetch<CloudWorkoutRecord[]>(
+    authedRestFetch<CloudWorkoutRecord[]>(
       `public_workouts?category=eq.LIVE&created_at=gte.${encodeURIComponent(since)}&order=created_at.desc&limit=30`,
       { method: 'GET' },
-      session.access_token,
     ).catch(() => [] as CloudWorkoutRecord[]),
     fetchCloudComments(hostWorkoutId).catch(() => [] as CloudCommentRecord[]),
   ]);

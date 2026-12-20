@@ -15,6 +15,7 @@ import type { Draft, Entry, ScreenProps } from '@forma/domain';
 import {
   computeLiveRoomParticipants,
   encodeLiveSessionMeta,
+  mergeAutoSyncedPartnerMoves,
   type LiveParticipantView,
 } from '@forma/domain/liveSession';
 import { weightMultiplier } from '@forma/domain/prediction';
@@ -64,6 +65,7 @@ type WorkoutLiveCfg = {
   liveRole?: 'host' | 'guest';
   liveCloudId?: string;
   liveInvitedIds?: string[];
+  liveDismissedMoves?: string[];
 };
 
 const parseWorkoutSettings = (raw?: string): Record<string, unknown> => {
@@ -87,6 +89,9 @@ const readLiveCfg = (raw?: string): WorkoutLiveCfg => {
     liveCloudId: typeof o.liveCloudId === 'string' ? o.liveCloudId : undefined,
     liveInvitedIds: Array.isArray(o.liveInvitedIds)
       ? o.liveInvitedIds.filter((x): x is string => typeof x === 'string')
+      : [],
+    liveDismissedMoves: Array.isArray(o.liveDismissedMoves)
+      ? o.liveDismissedMoves.filter((x): x is string => typeof x === 'string')
       : [],
   };
 };
@@ -156,8 +161,24 @@ export default function ActiveWorkoutModal({
   const [inviteBusyId, setInviteBusyId] = useState<string | null>(null);
   const [roomParticipants, setRoomParticipants] = useState<LiveParticipantView[]>([]);
   const [inviteFeedback, setInviteFeedback] = useState<string>('');
+  const [syncToast, setSyncToast] = useState<string | null>(null);
+  const [syncedByMap, setSyncedByMap] = useState<Record<string, string>>({});
   const liveCloudIdRef = useRef<string | null>(liveCfg.liveCloudId ?? null);
   const [busy, setBusy] = useState(false);
+  const workoutRef = useRef(workout);
+  const busyRef = useRef(busy);
+  const autoSyncSavingRef = useRef(false);
+  const dismissedRef = useRef<string[]>(liveCfg.liveDismissedMoves ?? []);
+  const syncToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  workoutRef.current = workout;
+  busyRef.current = busy;
+  dismissedRef.current = liveCfg.liveDismissedMoves ?? [];
+
+  useEffect(() => {
+    return () => {
+      if (syncToastTimerRef.current) clearTimeout(syncToastTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (liveCfg.liveCloudId) liveCloudIdRef.current = liveCfg.liveCloudId;
@@ -207,8 +228,17 @@ export default function ActiveWorkoutModal({
       appAlert('Neplatný název', 'Použij název cviku do 96 znaků.');
       return;
     }
+    const low = clean.toLowerCase();
     const nextMoves = uniq([...activeMoves, clean]);
-    await save(toWorkoutDraft(workout, { moves: nextMoves }));
+    const prevSettings = parseWorkoutSettings(workout.settings);
+    const nextDismissed = (liveCfg.liveDismissedMoves ?? []).filter((d) => d.toLowerCase() !== low);
+    await save(
+      toWorkoutDraft(workout, {
+        moves: nextMoves,
+        settings: JSON.stringify({ ...prevSettings, liveDismissedMoves: nextDismissed }),
+      }),
+    );
+    setSyncedByMap((prev) => ({ ...prev, [low]: ownerName }));
     appAlert('Cvik přidán', `Přidal jsi „${clean}“ ze společného tréninku (${ownerName}).`);
   };
 
@@ -241,6 +271,8 @@ export default function ActiveWorkoutModal({
     () => uniq([...(workout.moves ?? []), ...activeSets.map((st) => st.name)]),
     [workout.moves, activeSets],
   );
+  const activeMovesRef = useRef<string[]>(activeMoves);
+  activeMovesRef.current = activeMoves;
 
   const buildMovesFormatted = () =>
     activeMoves.map((mv) => {
@@ -312,7 +344,7 @@ export default function ActiveWorkoutModal({
     });
   }, [isSharedActive, activeMoves, activeSets, workout.name, workout.day, cloudSession?.user_id]);
 
-  // Real-time 5s polling of participants inside THIS shared room only
+  // Real-time 3.5s polling of participants inside THIS shared room + auto-sync new partner moves
   useEffect(() => {
     if (!isSharedActive || !isCloudConfigured() || !cloudSession) {
       setRoomParticipants([]);
@@ -338,12 +370,42 @@ export default function ActiveWorkoutModal({
           profilesById: res.profilesById,
         });
         setRoomParticipants(computed);
+
+        if (!busyRef.current && !autoSyncSavingRef.current && cloudSession?.user_id) {
+          const { mergedMoves, addedMoves } = mergeAutoSyncedPartnerMoves({
+            myUserId: cloudSession.user_id,
+            currentMoves: activeMovesRef.current,
+            participants: computed,
+            dismissedMoves: dismissedRef.current,
+          });
+          if (addedMoves.length > 0) {
+            autoSyncSavingRef.current = true;
+            try {
+              await save(toWorkoutDraft(workoutRef.current, { moves: mergedMoves }));
+              if (!alive) return;
+              setSyncedByMap((prev) => {
+                const next = { ...prev };
+                for (const item of addedMoves) {
+                  next[item.name.toLowerCase()] = item.byName;
+                }
+                return next;
+              });
+              const preview = addedMoves.map((m) => m.name).slice(0, 2).join(', ');
+              const extra = addedMoves.length > 2 ? ` +${addedMoves.length - 2}` : '';
+              setSyncToast(`Automaticky přidáno (${addedMoves[0].byName}): ${preview}${extra}`);
+              if (syncToastTimerRef.current) clearTimeout(syncToastTimerRef.current);
+              syncToastTimerRef.current = setTimeout(() => setSyncToast(null), 4000);
+            } finally {
+              autoSyncSavingRef.current = false;
+            }
+          }
+        }
       } catch {
         // Offline safe
       }
     };
     void poll();
-    const timer = setInterval(() => void poll(), 5000);
+    const timer = setInterval(() => void poll(), 3500);
     return () => {
       alive = false;
       clearInterval(timer);
@@ -482,8 +544,19 @@ export default function ActiveWorkoutModal({
     if (busy) return;
     setBusy(true);
     try {
+      const low = clean.toLowerCase();
       const nextMoves = uniq([...activeMoves, clean]);
-      await save(toWorkoutDraft(workout, { moves: nextMoves }));
+      const prevSettings = parseWorkoutSettings(workout.settings);
+      const prevDismissed = liveCfg.liveDismissedMoves ?? [];
+      const nextDismissed = prevDismissed.filter((d) => d.toLowerCase() !== low);
+      await save(
+        toWorkoutDraft(workout, {
+          moves: nextMoves,
+          ...(nextDismissed.length !== prevDismissed.length
+            ? { settings: JSON.stringify({ ...prevSettings, liveDismissedMoves: nextDismissed }) }
+            : {}),
+        }),
+      );
       setLibraryMode(null);
       // Lyfta flow: immediately open the newly added exercise full-screen!
       setFocusedMove(clean);
@@ -507,12 +580,24 @@ export default function ActiveWorkoutModal({
         style: 'destructive',
         onPress: () => {
           setBusy(true);
-          const toDelete = activeSets.filter((st) => st.name.toLowerCase() === name.toLowerCase());
-          const next = activeMoves.filter((m) => m.toLowerCase() !== name.toLowerCase());
+          const low = name.toLowerCase();
+          const toDelete = activeSets.filter((st) => st.name.toLowerCase() === low);
+          const next = activeMoves.filter((m) => m.toLowerCase() !== low);
           void (async () => {
             for (const st of toDelete) await remove(st.id);
-            await save(toWorkoutDraft(workout, { moves: next }));
-            if (focusedMove?.toLowerCase() === name.toLowerCase()) setFocusedMove(null);
+            if (isSharedActive) {
+              const prevSettings = parseWorkoutSettings(workout.settings);
+              const nextDismissed = uniq([...(liveCfg.liveDismissedMoves ?? []), low]);
+              await save(
+                toWorkoutDraft(workout, {
+                  moves: next,
+                  settings: JSON.stringify({ ...prevSettings, liveDismissedMoves: nextDismissed }),
+                }),
+              );
+            } else {
+              await save(toWorkoutDraft(workout, { moves: next }));
+            }
+            if (focusedMove?.toLowerCase() === low) setFocusedMove(null);
           })()
             .catch(() => appAlert('Chyba', 'Cvik nelze odebrat.'))
             .finally(() => setBusy(false));
@@ -664,6 +749,26 @@ export default function ActiveWorkoutModal({
           </View>
 
           <View style={{ paddingHorizontal: 14, paddingTop: 10, gap: 8 }}>
+            {Boolean(syncToast) && (
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 8,
+                  paddingHorizontal: 12,
+                  paddingVertical: 8,
+                  borderRadius: 12,
+                  backgroundColor: hexToRgba(theme.recoveryFresh, 0.16),
+                  borderWidth: 1,
+                  borderColor: hexToRgba(theme.recoveryFresh, 0.55),
+                }}
+              >
+                <AppIcon name="check" size={14} color={theme.recoveryFresh} strokeWidth={2.8} />
+                <Text style={{ color: theme.recoveryFresh, fontSize: 12.5, fontWeight: '800', flex: 1 }} numberOfLines={2}>
+                  {syncToast}
+                </Text>
+              </View>
+            )}
             <LiveStats
               workout={workout}
               sets={activeSets}
@@ -986,6 +1091,21 @@ export default function ActiveWorkoutModal({
                                 <Text style={s.countTxt}>{fmtInt(vol)} kg</Text>
                               </View>
                             )}
+                            {Boolean(syncedByMap[moveName.toLowerCase()]) && (
+                              <View
+                                style={[
+                                  s.countChip,
+                                  {
+                                    backgroundColor: hexToRgba(theme.recoveryFresh, 0.14),
+                                    borderColor: hexToRgba(theme.recoveryFresh, 0.45),
+                                  },
+                                ]}
+                              >
+                                <Text style={[s.countTxt, { color: theme.recoveryFresh }]}>
+                                  Přidal {syncedByMap[moveName.toLowerCase()]}
+                                </Text>
+                              </View>
+                            )}
                           </View>
                         </View>
                         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
@@ -1063,9 +1183,9 @@ export default function ActiveWorkoutModal({
                     <Text style={s.inviteTitle}>Společný trénink</Text>
                     <Text style={s.inviteSub}>
                       {isGuestSession
-                        ? `Jsi připojený u: ${liveCfg.liveHostName ?? 'Přítel'}`
+                        ? `Jsi připojený u: ${liveCfg.liveHostName ?? 'Přítel'} · cviky parťáků se přidávají automaticky`
                         : isHostSharing
-                          ? 'Pozvánky jsou aktivní · stav se aktualizuje každých 5 s'
+                          ? 'Cviky parťáků se přidávají automaticky každé 3 s'
                           : 'Pošli pozvánku příteli — přijde mu do zvonku Oznámení'}
                     </Text>
                   </View>
@@ -1150,7 +1270,9 @@ export default function ActiveWorkoutModal({
                               {canShowMoves && (
                                 <View style={{ gap: 5 }}>
                                   {p.moves.map((mv, idx) => {
-                                    const alreadyHave = activeMoves.some((m) => m.toLowerCase() === mv.name.toLowerCase());
+                                    const mvLow = mv.name.toLowerCase();
+                                    const alreadyHave = activeMoves.some((m) => m.toLowerCase() === mvLow);
+                                    const wasDismissed = (liveCfg.liveDismissedMoves ?? []).some((d) => d.toLowerCase() === mvLow);
                                     return (
                                       <View
                                         key={`${p.userId}-${idx}`}
@@ -1166,13 +1288,36 @@ export default function ActiveWorkoutModal({
                                             </Text>
                                           )}
                                         </View>
-                                        {!alreadyHave && (
+                                        {alreadyHave ? (
+                                          <View
+                                            style={{
+                                              flexDirection: 'row',
+                                              alignItems: 'center',
+                                              gap: 4,
+                                              paddingHorizontal: 8,
+                                              paddingVertical: 4,
+                                              borderRadius: 99,
+                                              backgroundColor: hexToRgba(theme.recoveryFresh, 0.14),
+                                              borderWidth: 1,
+                                              borderColor: hexToRgba(theme.recoveryFresh, 0.45),
+                                            }}
+                                          >
+                                            <AppIcon name="check" size={11} color={theme.recoveryFresh} strokeWidth={2.8} />
+                                            <Text style={{ color: theme.recoveryFresh, fontSize: 10.5, fontWeight: '800' }}>
+                                              V tréninku
+                                            </Text>
+                                          </View>
+                                        ) : wasDismissed ? (
                                           <Pressable
                                             style={s.liveMoveChip}
                                             onPress={() => void addMoveFromPartner(mv.name, p.displayName)}
                                           >
-                                            <Text style={s.liveMoveTxt}>+ Přidat mně</Text>
+                                            <Text style={s.liveMoveTxt}>+ Znovu přidat</Text>
                                           </Pressable>
+                                        ) : (
+                                          <Text style={{ color: theme.textMuted, fontSize: 10.5, fontWeight: '700' }}>
+                                            Synchronizuji…
+                                          </Text>
                                         )}
                                       </View>
                                     );

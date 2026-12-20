@@ -512,7 +512,7 @@ export default function Gym(
             </Text>
             <AppIcon name="chevronRight" size={15} color={theme.textMuted} />
           </Pressable>
-          <Feed all={allEntries} embedded onDeleteWorkout={deleteWorkoutWithSets} />
+          <Feed all={allEntries} embedded isActive={effectiveTab === 'friends'} save={save} onDeleteWorkout={deleteWorkoutWithSets} />
         </View>
       )}
       {(visitedTabs.me || effectiveTab === 'me') && (
@@ -1083,7 +1083,10 @@ export default function Gym(
                 }
               }
             } catch {
-              // Offline-first: local SQLite save already succeeded!
+              appAlert(
+                'Uloženo v telefonu',
+                'Trénink je bezpečně uložen lokálně. Na feed přátel se nahraje automaticky při dalším připojení k internetu.',
+              );
             }
           }
         }}/>}

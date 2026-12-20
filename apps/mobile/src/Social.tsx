@@ -1,6 +1,7 @@
 ﻿import { appAlert } from './DialogContext';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AppState,
   Image,
   Modal,
   PanResponder,
@@ -19,8 +20,8 @@ import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as ImagePicker from 'expo-image-picker';
 import { File, Paths } from 'expo-file-system';
 import * as SecureStore from 'expo-secure-store';
-import type { Entry } from '@forma/domain';
-import { decodeCloudMoves, extractAvatarFromRarity } from '@forma/domain/cloudMedia';
+import type { Draft, Entry } from '@forma/domain';
+import { decodeCloudMoves, encodeMovesWithPhoto, extractAvatarFromRarity } from '@forma/domain/cloudMedia';
 import { countWorkoutRecords } from '@forma/domain/records';
 import { weightMultiplier } from '@forma/domain/prediction';
 import { useApp } from './AppContext';
@@ -35,6 +36,7 @@ import {
   isCloudConfigured,
   listOwnCloudWorkouts,
   pruneOwnCloudPhotos,
+  publishWorkoutToCloud,
   sendFriendRequestByHandle,
   toggleCloudReaction,
   type CloudCommentRecord,
@@ -42,6 +44,7 @@ import {
   type PublicProfile,
 } from './cloud';
 import {
+  compressPhotoForCloud,
   friendPhotoCacheRoot,
   materializeFriendPhoto,
   pruneFriendPhotoCache,
@@ -99,6 +102,7 @@ const SET_LABEL: Record<SetType, string> = {
   timed: 'Čas',
 };
 const STORE_PREFIX = 'forma_social_v1_';
+const LAST_VIS_KEY = 'forma_last_workout_vis_v1';
 
 const difficultyLabel = (n: number): string => {
   if (n <= 2) return 'Velmi lehký';
@@ -448,9 +452,18 @@ export function Finish({
   onFinish: (name: string, settings: string) => Promise<void>;
   onDiscard?: () => Promise<void>;
 }) {
-  const { theme } = useApp();
+  const { theme, cloudSession } = useApp();
   const s = useMemo(() => makeStyles(theme), [theme]);
   const init = useMemo(() => parseSettings(workout.settings), [workout.settings]);
+  const wasLiveShared = useMemo(() => {
+    if (!workout.settings) return false;
+    try {
+      const raw = JSON.parse(workout.settings) as { liveRole?: unknown };
+      return raw?.liveRole === 'host' || raw?.liveRole === 'guest';
+    } catch {
+      return false;
+    }
+  }, [workout.settings]);
   const defaultMin =
     init?.durationMin ?? Math.max(1, Math.round(((workout.ended ?? Date.now()) - workout.created) / 60000));
   const [name, setName] = useState(workout.name);
@@ -459,9 +472,34 @@ export function Finish({
   const [durationText, setDurationText] = useState(String(defaultMin));
   const [category, setCategory] = useState<string>(init?.category ?? CATEGORIES[0]);
   const [difficultyNum, setDifficultyNum] = useState<number>(init?.difficultyNum ?? 6);
-  const [visibility, setVisibility] = useState<WorkoutVisibility>(init?.visibility ?? 'private');
+  const [visibility, setVisibility] = useState<WorkoutVisibility>(
+    init?.visibility ?? (wasLiveShared ? 'friends' : 'private'),
+  );
+  const visTouchedRef = useRef(false);
   const [privateNotes, setPrivateNotes] = useState(init?.privateNotes ?? '');
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (init?.visibility || wasLiveShared || !cloudSession) return;
+    let alive = true;
+    void SecureStore.getItemAsync(LAST_VIS_KEY)
+      .then((saved) => {
+        if (!alive || visTouchedRef.current) return;
+        if (saved === 'private' || saved === 'friends' || saved === 'public') {
+          setVisibility(saved);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [init?.visibility, wasLiveShared, cloudSession?.user_id]);
+
+  const chooseVisibility = (next: WorkoutVisibility) => {
+    visTouchedRef.current = true;
+    setVisibility(next);
+    void SecureStore.setItemAsync(LAST_VIS_KEY, next).catch(() => {});
+  };
 
   const [camOpen, setCamOpen] = useState(false);
   const [camFacing, setCamFacing] = useState<'back' | 'front'>('back');
@@ -606,6 +644,32 @@ export function Finish({
             </SurfaceCard>
 
             <SurfaceCard inModal style={s.glassCard}>
+              <Text style={s.label}>Kdo uvidí tento trénink?</Text>
+              <View style={{ flexDirection: 'row', gap: 6 }}>
+                {([
+                  ['private', 'Jen v telefonu', 'lock'],
+                  ['friends', 'Přátelé', 'users'],
+                  ['public', 'Veřejné', 'globe'],
+                ] as const).map(([key, label, icon]) => {
+                  const on = visibility === key;
+                  return (
+                    <Pressable key={key} onPress={() => chooseVisibility(key)} style={[s.visBtn, on && s.chipOn]}>
+                      <AppIcon name={icon} size={13} color={on ? theme.accent : theme.textMuted} />
+                      <Text style={[s.chipTxt, on && s.chipTxtOn]} numberOfLines={1}>{label}</Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              <Text style={s.mutedSm}>
+                {visibility === 'private'
+                  ? 'Zůstane jen v tomto mobilu a nezobrazí se přátelům.'
+                  : visibility === 'friends'
+                    ? 'Zobrazí se ve feedu tvým přijatým přátelům (bez soukromých poznámek).'
+                    : 'Zobrazí se ve feedu všem uživatelům (bez soukromých poznámek).'}
+              </Text>
+            </SurfaceCard>
+
+            <SurfaceCard inModal style={s.glassCard}>
               <View style={s.rowBetween}>
                 <Text style={s.label}>Fotka tréninku</Text>
                 {photo ? (
@@ -659,22 +723,6 @@ export function Finish({
             </SurfaceCard>
 
             <SurfaceCard inModal style={s.glassCard}>
-              <Text style={s.label}>Viditelnost</Text>
-              <View style={{ flexDirection: 'row', gap: 6 }}>
-                {([
-                  ['private', 'Jen v telefonu', 'lock'],
-                  ['friends', 'Přátelé', 'users'],
-                  ['public', 'Veřejné', 'globe'],
-                ] as const).map(([key, label, icon]) => {
-                  const on = visibility === key;
-                  return (
-                    <Pressable key={key} onPress={() => setVisibility(key)} style={[s.visBtn, on && s.chipOn]}>
-                      <AppIcon name={icon} size={13} color={on ? theme.accent : theme.textMuted} />
-                      <Text style={[s.chipTxt, on && s.chipTxtOn]} numberOfLines={1}>{label}</Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
               <Text style={s.label}>Soukromé poznámky (nikdy se nesdílí)</Text>
               <TextInput value={privateNotes} onChangeText={setPrivateNotes} multiline placeholder="Technika, únava, bolest, poznámky jen pro tebe…" placeholderTextColor={theme.textDim} style={[s.glassInput, s.multiInput]} />
             </SurfaceCard>
@@ -689,7 +737,15 @@ export function Finish({
 
           <View style={s.glassStickyFooter}>
             <Pressable style={[s.limeBtn, busy && s.dim]} disabled={busy} onPress={() => void handleSave()}>
-              <Text style={s.limeBtnTxt}>{busy ? 'Ukládám trénink…' : 'Uložit dokončený trénink'}</Text>
+              <Text style={s.limeBtnTxt}>
+                {busy
+                  ? 'Ukládám trénink…'
+                  : visibility === 'friends'
+                    ? 'Uložit a sdílet přátelům'
+                    : visibility === 'public'
+                      ? 'Uložit a zveřejnit'
+                      : 'Uložit jen do telefonu'}
+              </Text>
             </Pressable>
           </View>
 
@@ -723,10 +779,14 @@ export function Finish({
 function FeedInner({
   all,
   embedded = false,
+  isActive = true,
+  save,
   onDeleteWorkout,
 }: {
   all: Entry[];
   embedded?: boolean;
+  isActive?: boolean;
+  save?: (draft: Draft) => Promise<Entry>;
   onDeleteWorkout?: (workoutId: string) => Promise<void>;
 }) {
   const { theme, cloudSession } = useApp();
@@ -737,6 +797,11 @@ function FeedInner({
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [cloudPosts, setCloudPosts] = useState<CloudWorkoutRecord[]>([]);
   const [cloudBusy, setCloudBusy] = useState(false);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+  const [sharingId, setSharingId] = useState<string | null>(null);
+  const lastReloadAtRef = useRef(0);
+  const allRef = useRef(all);
+  allRef.current = all;
   const [cloudLikes, setCloudLikes] = useState<Record<string, { count: number; mine: boolean }>>({});
   const [cloudComments, setCloudComments] = useState<Record<string, CloudCommentRecord[]>>({});
   const [cloudProfiles, setCloudProfiles] = useState<Record<string, PublicProfile>>({});
@@ -864,18 +929,94 @@ function FeedInner({
     return keys;
   };
 
-  const reloadCloud = async () => {
+  const reloadCloud = async (force = false) => {
     if (!cloudActive) return;
+    const now = Date.now();
+    if (!force && now - lastReloadAtRef.current < 2500) return;
+    lastReloadAtRef.current = now;
     setCloudBusy(true);
+    setCloudError(null);
     try {
       await flushPendingCloudDeletes().catch(() => 0);
 
-      let feed = (await fetchCloudFeed(25)).filter((cp) => cp.category !== 'LIVE');
+      const snapshotAll = allRef.current;
+      const hasLocalProfile = snapshotAll.some((e) => e.kind === 'planner' && e.name === 'Profil v1');
+      let ownCloudRows: CloudWorkoutRecord[] = [];
 
-      // Auto-clean orphaned own cloud workouts that were deleted locally (e.g. before cloudId tracking existed)
-      const hasLocalProfile = all.some((e) => e.kind === 'planner' && e.name === 'Profil v1');
       if (cloudSession && hasLocalProfile) {
-        const localFinished = all.filter((e) => e.kind === 'workout' && Boolean(e.ended));
+        ownCloudRows = await listOwnCloudWorkouts(50).catch(() => [] as CloudWorkoutRecord[]);
+        const localFinished = snapshotAll.filter((e) => e.kind === 'workout' && Boolean(e.ended));
+
+        // 1. Auto-sync any local workout marked friends/public that wasn't uploaded yet
+        if (save) {
+          for (const w of localFinished) {
+            const cfg = parseSettings(w.settings);
+            if (!cfg || (cfg.visibility !== 'friends' && cfg.visibility !== 'public') || cfg.cloudId) continue;
+            const existing = ownCloudRows.find((r) => r.day === w.day && r.title === w.name);
+            const { day: _d, created: _c, updated: _u, zone: _z, offset: _o, ...base } = w;
+            if (existing) {
+              await save({
+                ...base,
+                kind: 'workout',
+                settings: JSON.stringify({ ...cfg, cloudId: existing.id }),
+              }).catch(() => {});
+              continue;
+            }
+            try {
+              const sets = snapshotAll.filter((st) => st.kind === 'set' && st.session === w.id);
+              const moves = uniqMoves([...(cfg.moves ?? w.moves ?? []), ...sets.map((st) => st.name)]);
+              const compressedB64 = cfg.photo
+                ? await compressPhotoForCloud(cfg.photo, 640, 68)
+                : undefined;
+              const cloudMoves = encodeMovesWithPhoto(moves, compressedB64, 72);
+              const newId = await publishWorkoutToCloud({
+                title: w.name,
+                day: w.day,
+                duration_min: cfg.durationMin,
+                volume_kg: cfg.volumeKg ?? Math.round(calcVolume(sets)),
+                sets_count: cfg.setsCount ?? sets.length,
+                category: cfg.category,
+                difficulty: cfg.difficulty,
+                difficulty_num: cfg.difficultyNum,
+                public_text: cfg.text,
+                moves_json: cloudMoves,
+                visibility: cfg.visibility,
+              });
+              if (newId) {
+                await save({
+                  ...base,
+                  kind: 'workout',
+                  settings: JSON.stringify({ ...cfg, cloudId: newId }),
+                }).catch(() => {});
+                ownCloudRows.push({
+                  id: newId,
+                  author_id: cloudSession.user_id,
+                  title: w.name,
+                  day: w.day,
+                  duration_min: cfg.durationMin,
+                  volume_kg: cfg.volumeKg ?? Math.round(calcVolume(sets)),
+                  sets_count: cfg.setsCount ?? sets.length,
+                  category: cfg.category,
+                  difficulty: cfg.difficulty,
+                  difficulty_num: cfg.difficultyNum,
+                  public_text: cfg.text,
+                  moves_json: cloudMoves,
+                  visibility: cfg.visibility,
+                  created_at: new Date().toISOString(),
+                });
+              }
+            } catch {
+              // Retry on next refresh
+            }
+          }
+        }
+      }
+
+      let feed = (await fetchCloudFeed(50)).filter((cp) => cp.category !== 'LIVE');
+
+      // 2. Auto-clean orphaned own cloud workouts deleted locally (with 2-minute grace period)
+      if (cloudSession && hasLocalProfile && ownCloudRows.length > 0) {
+        const localFinished = snapshotAll.filter((e) => e.kind === 'workout' && Boolean(e.ended));
         const localCloudIds = new Set<string>();
         const localDayTitle = new Set<string>();
         for (const w of localFinished) {
@@ -883,9 +1024,10 @@ function FeedInner({
           if (cfg?.cloudId) localCloudIds.add(cfg.cloudId);
           localDayTitle.add(`${w.day}|${w.name}`);
         }
-        const ownCloudRows = await listOwnCloudWorkouts(40).catch(() => [] as CloudWorkoutRecord[]);
         const orphanIds: string[] = [];
         for (const row of ownCloudRows) {
+          const createdMs = Date.parse(row.created_at);
+          if (Number.isFinite(createdMs) && Date.now() - createdMs < 120_000) continue;
           const matched = localCloudIds.has(row.id) || localDayTitle.has(`${row.day}|${row.title}`);
           if (!matched) orphanIds.push(row.id);
         }
@@ -948,8 +1090,8 @@ function FeedInner({
         }
         setCloudLikes(rMap);
       }
-    } catch {
-      // Offline fallback to local posts
+    } catch (err) {
+      setCloudError(err instanceof Error ? err.message : 'Nepodařilo se načíst tréninky přátel.');
     } finally {
       setCloudBusy(false);
     }
@@ -1011,9 +1153,64 @@ function FeedInner({
   };
 
   const hasLoadedEntries = all.length > 0;
+  const finishedCount = useMemo(
+    () => all.filter((e) => e.kind === 'workout' && Boolean(e.ended)).length,
+    [all],
+  );
   useEffect(() => {
-    void reloadCloud();
-  }, [cloudActive, cloudSession?.user_id, hasLoadedEntries]);
+    if (!isActive) return;
+    void reloadCloud(false);
+  }, [cloudActive, cloudSession?.user_id, hasLoadedEntries, isActive, finishedCount]);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active' && isActive) {
+        void reloadCloud(false);
+      }
+    });
+    return () => sub.remove();
+  }, [isActive, cloudActive, cloudSession?.user_id]);
+
+  const handlePublishExistingToFriends = async (p: (typeof posts)[number]) => {
+    if (!cloudSession || !save) {
+      appAlert('Přihlášení', 'Pro sdílení přátelům se přihlas v Nastavení → Účet.');
+      return;
+    }
+    if (sharingId) return;
+    setSharingId(p.workout.id);
+    try {
+      const cfg: WorkoutSettings = p.cfg ?? { v: 1 };
+      const compressedB64 = cfg.photo
+        ? await compressPhotoForCloud(cfg.photo, 640, 68)
+        : undefined;
+      const cloudMoves = encodeMovesWithPhoto(p.moves, compressedB64, 72);
+      const cloudId = await publishWorkoutToCloud({
+        title: p.workout.name,
+        day: p.workout.day,
+        duration_min: p.durationMin,
+        volume_kg: Math.round(p.volumeKg),
+        sets_count: p.setsCount,
+        category: cfg.category,
+        difficulty: cfg.difficulty,
+        difficulty_num: cfg.difficultyNum,
+        public_text: cfg.text,
+        moves_json: cloudMoves,
+        visibility: 'friends',
+      });
+      const { day: _d, created: _c, updated: _u, zone: _z, offset: _o, ...base } = p.workout;
+      await save({
+        ...base,
+        kind: 'workout',
+        settings: JSON.stringify({ ...cfg, visibility: 'friends', ...(cloudId ? { cloudId } : {}) }),
+      });
+      appAlert('Nasdíleno přátelům', `Trénink „${p.workout.name}“ teď uvidí tvoji přátelé ve feedu.`);
+      void reloadCloud(true);
+    } catch (err) {
+      appAlert('Sdílení selhalo', err instanceof Error ? err.message : 'Zkontroluj připojení k internetu.');
+    } finally {
+      setSharingId(null);
+    }
+  };
 
   const posts = useMemo(() => {
     const workouts = all.filter((e) => e.kind === 'workout' && Boolean(e.ended));
@@ -1135,6 +1332,11 @@ function FeedInner({
     });
   };
 
+  const friendCloudPosts = useMemo(
+    () => cloudPosts.filter((cp) => !cloudSession || cp.author_id !== cloudSession.user_id),
+    [cloudPosts, cloudSession?.user_id],
+  );
+
   return (
     <ScrollView
       style={s.screen}
@@ -1144,16 +1346,46 @@ function FeedInner({
         cloudActive ? (
           <RefreshControl
             refreshing={cloudBusy}
-            onRefresh={() => void reloadCloud()}
+            onRefresh={() => void reloadCloud(true)}
             tintColor={theme.accent}
             colors={[theme.accent]}
           />
         ) : undefined
       }
     >
-      {cloudPosts
-        .filter((cp) => !cloudSession || cp.author_id !== cloudSession.user_id)
-        .map((cp) => {
+      {cloudActive && cloudError && (
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 8,
+            backgroundColor: theme.dangerBg,
+            borderWidth: 1,
+            borderColor: theme.dangerBorder,
+            borderRadius: 12,
+            paddingHorizontal: 12,
+            paddingVertical: 9,
+          }}
+        >
+          <Text style={{ flex: 1, color: theme.danger, fontSize: 12, fontWeight: '700' }} numberOfLines={2}>
+            {cloudError}
+          </Text>
+          <Pressable
+            onPress={() => void reloadCloud(true)}
+            style={{
+              paddingHorizontal: 10,
+              paddingVertical: 5,
+              borderRadius: 8,
+              backgroundColor: theme.card,
+              borderWidth: 1,
+              borderColor: theme.border,
+            }}
+          >
+            <Text style={{ color: theme.text, fontSize: 11.5, fontWeight: '800' }}>Zkusit</Text>
+          </Pressable>
+        </View>
+      )}
+      {friendCloudPosts.map((cp) => {
           const like = cloudLikes[cp.id] ?? { count: 0, mine: false };
           const cOpen = Boolean(openCloudComments[cp.id]);
           const cList = cloudComments[cp.id] ?? [];
@@ -1325,11 +1557,11 @@ function FeedInner({
             </View>
           );
         })}
-      {posts.length === 0 ? (
+      {posts.length === 0 && friendCloudPosts.length === 0 ? (
         <View style={s.card}>
           <Text style={s.h1}>Zatím prázdný feed</Text>
           <Text style={s.mutedSm}>
-            Dokonči svůj první trénink tlačítkem Nový trénink vpravo dole a zobrazí se tady s přehledem výkonů.
+            Dokonči svůj první trénink tlačítkem Nový trénink vpravo dole a zvol Přátelé nebo Veřejné.
           </Text>
         </View>
       ) : (
@@ -1356,6 +1588,78 @@ function FeedInner({
                       {p.cfg?.category ? ` · ${p.cfg.category}` : ''}
                       {p.cfg?.difficultyNum ? ` · ${p.cfg.difficultyNum}/10` : p.cfg?.difficulty ? ` · ${p.cfg.difficulty}` : ''}
                     </Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 4, flexWrap: 'wrap' }}>
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 4,
+                          paddingHorizontal: 7,
+                          paddingVertical: 2,
+                          borderRadius: 99,
+                          borderWidth: 1,
+                          borderColor:
+                            p.cfg?.visibility === 'friends' || p.cfg?.visibility === 'public'
+                              ? theme.accentBorder
+                              : theme.border,
+                          backgroundColor:
+                            p.cfg?.visibility === 'friends' || p.cfg?.visibility === 'public'
+                              ? theme.accentSoft
+                              : theme.surfaceSubtle,
+                        }}
+                      >
+                        <AppIcon
+                          name={p.cfg?.visibility === 'public' ? 'globe' : p.cfg?.visibility === 'friends' ? 'users' : 'lock'}
+                          size={10}
+                          color={
+                            p.cfg?.visibility === 'friends' || p.cfg?.visibility === 'public'
+                              ? theme.accent
+                              : theme.textMuted
+                          }
+                        />
+                        <Text
+                          style={{
+                            fontSize: 10,
+                            fontWeight: '800',
+                            color:
+                              p.cfg?.visibility === 'friends' || p.cfg?.visibility === 'public'
+                                ? theme.accent
+                                : theme.textMuted,
+                          }}
+                        >
+                          {p.cfg?.visibility === 'public'
+                            ? 'Veřejné'
+                            : p.cfg?.visibility === 'friends'
+                              ? p.cfg?.cloudId
+                                ? 'Sdíleno přátelům'
+                                : 'Čeká na nahrání'
+                              : 'Jen v telefonu'}
+                        </Text>
+                      </View>
+                      {cloudActive &&
+                        cloudSession &&
+                        save &&
+                        (!p.cfg?.cloudId || p.cfg?.visibility === 'private' || !p.cfg?.visibility) && (
+                          <Pressable
+                            disabled={sharingId === id}
+                            onPress={() => void handlePublishExistingToFriends(p)}
+                            style={{
+                              paddingHorizontal: 8,
+                              paddingVertical: 2,
+                              borderRadius: 99,
+                              backgroundColor: theme.accent,
+                            }}
+                          >
+                            <Text style={{ fontSize: 10, fontWeight: '900', color: theme.onAccent }}>
+                              {sharingId === id
+                                ? 'Nahrávám…'
+                                : p.cfg?.visibility === 'friends' || p.cfg?.visibility === 'public'
+                                  ? 'Nahrát do feedu'
+                                  : 'Sdílet přátelům'}
+                            </Text>
+                          </Pressable>
+                        )}
+                    </View>
                   </View>
                 </Pressable>
                 <View style={{ flexDirection: 'row', gap: 6 }}>

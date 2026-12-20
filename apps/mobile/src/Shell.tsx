@@ -713,7 +713,10 @@ function ShellInner({
                   }
                 }
               } catch {
-                // Offline-first: local SQLite save already succeeded!
+                appAlert(
+                  'Uloženo v telefonu',
+                  'Trénink je bezpečně uložen lokálně. Na feed přátel se nahraje automaticky při dalším připojení k internetu.',
+                );
               }
             }
           }}
