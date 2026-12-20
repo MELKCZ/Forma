@@ -4,12 +4,14 @@ android/
 ios/
 dist/
 *.apk
+Forma.apk
 *.aab
 *.jks
 *.keystore
 *.db*
 *.log
 .env*
+!apps/mobile/.env.example
 .local/
 research_notes/
 reports/

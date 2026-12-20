@@ -1,0 +1,440 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { AppState } from 'react-native';
+import type { Draft, Entry } from '@forma/domain';
+import { attachAvatarToRarity, normalizeCloudHandle } from '@forma/domain/cloudMedia';
+import { getDietProfile, type DietProfile } from '@forma/domain/diets';
+import { computeGamification } from '@forma/domain/gamification';
+import {
+  computeDailyTargets,
+  DEFAULT_USER_PROFILE,
+  normalizeUserProfile,
+  ONBOARDING_NAME,
+  parseUserProfile,
+  serializeUserProfile,
+  type DailyNutritionTargets,
+  type UserProfileConfig,
+} from '@forma/domain/onboarding';
+import {
+  DEFAULT_PREFERENCES,
+  normalizePreferences,
+  parsePreferences,
+  PREFERENCES_NAME,
+  serializePreferences,
+  type UserPreferences,
+} from '@forma/domain/preferences';
+import {
+  ensureOwnProfileSynced,
+  getCloudSession,
+  isCloudConfigured,
+  refreshCloudSession,
+  type StoredSession,
+} from './cloud';
+import { appAlert } from './DialogContext';
+import {
+  readConnectedWearables,
+  readWatchDashboardSnapshot,
+  requestWatchBluetoothPermission,
+  syncFromHealthConnect,
+  type WatchDashboardSnapshot,
+  type WearableDevice,
+  type WearableScanResult,
+} from './healthConnect';
+import { translate, type I18nKey } from './i18n';
+import { compressAvatarForCloud } from './photoCache';
+import { resolveTheme, type AppTheme } from './theme';
+
+const watchKeyOf = (d: WearableDevice) => `${d.name}|${d.addressTail}`;
+
+const EMPTY_WEARABLES: WearableScanResult = {
+  permissionGranted: false,
+  bluetoothEnabled: false,
+  devices: [],
+};
+
+const todayIsoLocal = (): string => {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+};
+
+export type AppContextValue = {
+  prefs: UserPreferences;
+  theme: AppTheme;
+  profile: UserProfileConfig;
+  diet: DietProfile;
+  targets: DailyNutritionTargets;
+  cloudSession: StoredSession | null;
+  cloudProfileHandle: string | null;
+  cloudProfileError: string | null;
+  cloudProfileSyncing: boolean;
+  wearables: WearableScanResult;
+  watchSnap: WatchDashboardSnapshot | null;
+  watchBusy: boolean;
+  connectedWatchName?: string;
+  updatePrefs: (
+    next: Partial<UserPreferences> | ((prev: UserPreferences) => UserPreferences),
+  ) => Promise<void>;
+  updateProfile: (
+    next: Partial<UserProfileConfig> | ((prev: UserProfileConfig) => UserProfileConfig),
+  ) => Promise<void>;
+  reloadCloudSession: () => Promise<StoredSession | null>;
+  syncOwnProfileNow: () => Promise<string | null>;
+  refreshWatchSilent: () => Promise<void>;
+  connectWatchBluetooth: () => Promise<void>;
+  syncWatchNow: (saveFn?: (draft: Draft) => Promise<Entry>) => Promise<void>;
+  t: (key: I18nKey) => string;
+};
+
+const fallbackValue: AppContextValue = {
+  prefs: DEFAULT_PREFERENCES,
+  theme: resolveTheme(DEFAULT_PREFERENCES.uiStyle, DEFAULT_PREFERENCES.colorScheme),
+  profile: DEFAULT_USER_PROFILE,
+  diet: getDietProfile(DEFAULT_USER_PROFILE.dietId),
+  targets: computeDailyTargets(DEFAULT_USER_PROFILE),
+  cloudSession: null,
+  cloudProfileHandle: null,
+  cloudProfileError: null,
+  cloudProfileSyncing: false,
+  wearables: EMPTY_WEARABLES,
+  watchSnap: null,
+  watchBusy: false,
+  connectedWatchName: undefined,
+  updatePrefs: async () => undefined,
+  updateProfile: async () => undefined,
+  reloadCloudSession: async () => null,
+  syncOwnProfileNow: async () => null,
+  refreshWatchSilent: async () => undefined,
+  connectWatchBluetooth: async () => undefined,
+  syncWatchNow: async () => undefined,
+  t: (key) => translate(DEFAULT_PREFERENCES.locale, key),
+};
+
+const AppContext = createContext<AppContextValue>(fallbackValue);
+
+export function AppProvider({
+  all,
+  save,
+  children,
+}: {
+  all: Entry[];
+  save: (draft: Draft) => Promise<Entry>;
+  children: React.ReactNode;
+}): React.ReactElement {
+  const existingPrefs = useMemo(
+    () => all.find((e) => e.kind === 'planner' && e.name === PREFERENCES_NAME),
+    [all],
+  );
+  const existingProfile = useMemo(
+    () => all.find((e) => e.kind === 'planner' && e.name === ONBOARDING_NAME),
+    [all],
+  );
+  const existingPubProfile = useMemo(
+    () => all.find((e) => e.kind === 'planner' && e.name === 'Profil v1'),
+    [all],
+  );
+
+  const prefs = useMemo(
+    () => parsePreferences(existingPrefs?.settings),
+    [existingPrefs?.settings],
+  );
+  const profile = useMemo(
+    () => parseUserProfile(existingProfile?.settings),
+    [existingProfile?.settings],
+  );
+  const theme = useMemo(
+    () => resolveTheme(prefs.uiStyle, prefs.colorScheme),
+    [prefs.uiStyle, prefs.colorScheme],
+  );
+  const diet = useMemo(() => getDietProfile(profile.dietId), [profile.dietId]);
+  const targets = useMemo(() => computeDailyTargets(profile), [profile]);
+
+  const [cloudSession, setCloudSession] = useState<StoredSession | null>(null);
+  const [cloudProfileHandle, setCloudProfileHandle] = useState<string | null>(null);
+  const [cloudProfileError, setCloudProfileError] = useState<string | null>(null);
+  const [cloudProfileSyncing, setCloudProfileSyncing] = useState(false);
+  const lastProfileSyncSigRef = useRef<string>('');
+
+  // Shared Watch & Health Connect live snapshot (visible across Today, Progress, Growth)
+  const [wearables, setWearables] = useState<WearableScanResult>(EMPTY_WEARABLES);
+  const [watchSnap, setWatchSnap] = useState<WatchDashboardSnapshot | null>(null);
+  const [watchBusy, setWatchBusy] = useState(false);
+
+  const reloadCloudSession = useCallback(async () => {
+    const s = (await refreshCloudSession()) ?? (await getCloudSession());
+    setCloudSession(s);
+    if (!s) {
+      setCloudProfileHandle(null);
+      setCloudProfileError(null);
+      lastProfileSyncSigRef.current = '';
+    }
+    return s;
+  }, []);
+
+  useEffect(() => {
+    void reloadCloudSession();
+  }, [reloadCloudSession]);
+
+  const refreshWatchSilent = useCallback(async () => {
+    const [bt, hc] = await Promise.all([
+      readConnectedWearables().catch(() => EMPTY_WEARABLES),
+      readWatchDashboardSnapshot(false).catch(() => null),
+    ]);
+    setWearables(bt);
+    if (hc) setWatchSnap(hc);
+  }, []);
+
+  useEffect(() => {
+    void refreshWatchSilent();
+    const timer = setInterval(() => {
+      void refreshWatchSilent();
+    }, 180000);
+    const subState = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        void refreshWatchSilent();
+      }
+    });
+    return () => {
+      clearInterval(timer);
+      subState.remove();
+    };
+  }, [refreshWatchSilent]);
+
+  const connectWatchBluetooth = useCallback(async () => {
+    const granted = await requestWatchBluetoothPermission();
+    const bt = await readConnectedWearables().catch(() => EMPTY_WEARABLES);
+    setWearables(bt);
+    if (!granted) {
+      appAlert('Bluetooth oprávnění', 'Bez povolení nelze zobrazit název a baterii hodinek.');
+    } else if (!bt.bluetoothEnabled) {
+      appAlert('Bluetooth vypnutý', 'Zapni Bluetooth v telefonu pro načtení spárovaných hodinek.');
+    }
+  }, []);
+
+  const syncWatchNow = useCallback(
+    async (saveFn?: (draft: Draft) => Promise<Entry>) => {
+      if (watchBusy) return;
+      setWatchBusy(true);
+      try {
+        const res = await syncFromHealthConnect(saveFn ?? save);
+        await refreshWatchSilent();
+        appAlert(res.available ? 'Hodinky synchronizovány' : 'Health Connect', res.message);
+      } catch {
+        appAlert('Chyba synchronizace', 'Nepodařilo se načíst data z Health Connect.');
+      } finally {
+        setWatchBusy(false);
+      }
+    },
+    [refreshWatchSilent, save, watchBusy],
+  );
+
+  const connectedWatchName = useMemo(() => {
+    const devices = wearables.devices;
+    const picked = prefs.selectedWatchKey
+      ? devices.find((d) => watchKeyOf(d) === prefs.selectedWatchKey)
+      : undefined;
+    const active = picked ?? devices.find((d) => d.connected) ?? devices[0];
+    if (active) {
+      const k = watchKeyOf(active);
+      return prefs.watchAliases?.[k] || active.name;
+    }
+    return watchSnap?.sourceApp;
+  }, [wearables.devices, prefs.selectedWatchKey, prefs.watchAliases, watchSnap?.sourceApp]);
+
+  const syncOwnProfileNow = useCallback(async (): Promise<string | null> => {
+    if (!isCloudConfigured()) return null;
+    const session = (await refreshCloudSession()) ?? cloudSession;
+    if (!session) return null;
+
+    setCloudProfileSyncing(true);
+    try {
+      let rawHandle = profile.handle;
+      let rawDisplayName = profile.displayName;
+      let bio = '';
+      let avatarStyle = 'ice';
+      let avatarUri: string | undefined;
+
+      if (existingPubProfile?.settings) {
+        try {
+          const parsed = JSON.parse(existingPubProfile.settings) as Record<string, unknown>;
+          if (typeof parsed.handle === 'string' && parsed.handle.trim()) rawHandle = parsed.handle;
+          if (typeof parsed.displayName === 'string' && parsed.displayName.trim()) {
+            rawDisplayName = parsed.displayName;
+          }
+          if (typeof parsed.bio === 'string') bio = parsed.bio;
+          if (typeof parsed.avatarStyle === 'string' && parsed.avatarStyle.trim()) {
+            avatarStyle = parsed.avatarStyle;
+          }
+          if (typeof parsed.avatarUri === 'string' && parsed.avatarUri.startsWith('file://')) {
+            avatarUri = parsed.avatarUri;
+          }
+        } catch {
+          // ignore invalid local json
+        }
+      }
+
+      const displayName = (rawDisplayName || session.email?.split('@')[0] || 'Můj profil').trim();
+      const handle = normalizeCloudHandle(rawHandle, displayName || session.email);
+      const gami = computeGamification(all, todayIsoLocal());
+      const avatarB64 = avatarUri ? await compressAvatarForCloud(avatarUri) : undefined;
+      const raritySummary = attachAvatarToRarity(gami.rarityCounts, avatarB64);
+
+      const syncedHandle = await ensureOwnProfileSynced({
+        handle,
+        display_name: displayName.slice(0, 48),
+        bio: bio.slice(0, 280),
+        avatar_style: avatarStyle,
+        level: gami.level,
+        rarity_summary: raritySummary,
+      });
+      if (syncedHandle) {
+        setCloudProfileHandle(syncedHandle);
+        setCloudProfileError(null);
+        lastProfileSyncSigRef.current = `${session.user_id}|${handle}|${displayName}|${bio}|${avatarStyle}|${gami.level}|${avatarUri ?? ''}`;
+      }
+      return syncedHandle;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Nepodařilo se synchronizovat veřejný profil.';
+      setCloudProfileError(msg);
+      throw err;
+    } finally {
+      setCloudProfileSyncing(false);
+    }
+  }, [all, cloudSession, existingPubProfile?.settings, profile.displayName, profile.handle]);
+
+  // Automatically register/sync signed-in user into Supabase public_profiles so @handle always exists!
+  useEffect(() => {
+    if (!isCloudConfigured() || !cloudSession) return;
+
+    let rawHandle = profile.handle ?? '';
+    let rawDisplayName = profile.displayName ?? '';
+    let bio = '';
+    let avatarStyle = 'ice';
+    let avatarUri = '';
+    if (existingPubProfile?.settings) {
+      try {
+        const parsed = JSON.parse(existingPubProfile.settings) as Record<string, unknown>;
+        if (typeof parsed.handle === 'string' && parsed.handle.trim()) rawHandle = parsed.handle;
+        if (typeof parsed.displayName === 'string' && parsed.displayName.trim()) {
+          rawDisplayName = parsed.displayName;
+        }
+        if (typeof parsed.bio === 'string') bio = parsed.bio;
+        if (typeof parsed.avatarStyle === 'string') avatarStyle = parsed.avatarStyle;
+        if (typeof parsed.avatarUri === 'string') avatarUri = parsed.avatarUri;
+      } catch {
+        // ignore
+      }
+    }
+    const gami = computeGamification(all, todayIsoLocal());
+    const sig = `${cloudSession.user_id}|${rawHandle}|${rawDisplayName}|${bio}|${avatarStyle}|${gami.level}|${avatarUri}`;
+    if (sig === lastProfileSyncSigRef.current) return;
+
+    let alive = true;
+    const timer = setTimeout(() => {
+      void syncOwnProfileNow()
+        .then((h) => {
+          if (alive && h) lastProfileSyncSigRef.current = sig;
+        })
+        .catch(() => {
+          // cloudProfileError is already populated for visible status / retry button
+        });
+    }, 500);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [all, cloudSession, existingPubProfile?.settings, profile.displayName, profile.handle, syncOwnProfileNow]);
+
+  const updatePrefs = useCallback(
+    async (
+      next: Partial<UserPreferences> | ((prev: UserPreferences) => UserPreferences),
+    ) => {
+      const merged = typeof next === 'function' ? next(prefs) : { ...prefs, ...next };
+      const normalized = normalizePreferences(merged);
+      await save({
+        id: existingPrefs?.id,
+        kind: 'planner',
+        name: PREFERENCES_NAME,
+        settings: serializePreferences(normalized),
+      });
+    },
+    [existingPrefs?.id, prefs, save],
+  );
+
+  const updateProfile = useCallback(
+    async (
+      next: Partial<UserProfileConfig> | ((prev: UserProfileConfig) => UserProfileConfig),
+    ) => {
+      const merged = typeof next === 'function' ? next(profile) : { ...profile, ...next };
+      const normalized = normalizeUserProfile(merged);
+      await save({
+        id: existingProfile?.id,
+        kind: 'planner',
+        name: ONBOARDING_NAME,
+        settings: serializeUserProfile(normalized),
+      });
+    },
+    [existingProfile?.id, profile, save],
+  );
+
+  const t = useCallback(
+    (key: I18nKey) => translate(prefs.locale, key),
+    [prefs.locale],
+  );
+
+  const value = useMemo<AppContextValue>(
+    () => ({
+      prefs,
+      theme,
+      profile,
+      diet,
+      targets,
+      cloudSession,
+      cloudProfileHandle,
+      cloudProfileError,
+      cloudProfileSyncing,
+      wearables,
+      watchSnap,
+      watchBusy,
+      connectedWatchName,
+      updatePrefs,
+      updateProfile,
+      reloadCloudSession,
+      syncOwnProfileNow,
+      refreshWatchSilent,
+      connectWatchBluetooth,
+      syncWatchNow,
+      t,
+    }),
+    [
+      prefs,
+      theme,
+      profile,
+      diet,
+      targets,
+      cloudSession,
+      cloudProfileHandle,
+      cloudProfileError,
+      cloudProfileSyncing,
+      wearables,
+      watchSnap,
+      watchBusy,
+      connectedWatchName,
+      updatePrefs,
+      updateProfile,
+      reloadCloudSession,
+      syncOwnProfileNow,
+      refreshWatchSilent,
+      connectWatchBluetooth,
+      syncWatchNow,
+      t,
+    ],
+  );
+
+  return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
+}
+
+export function useApp(): AppContextValue {
+  return useContext(AppContext);
+}

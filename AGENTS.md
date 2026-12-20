@@ -4,7 +4,7 @@ Přečti [architekturu](docs/02-architecture.md), [aktuální milník](docs/05-r
 
 ## Schvalovací bod
 
-Uživatel schválil fázi 2, M1 a instalaci NDK. Aktuální zadání je M1 offline, bez účtů a cloudu. Antigravity pracuje v přidělených izolovaných souborech nad společným základem. Každý upravuje pouze své cesty. 
+Uživatel schválil fázi 2, NDK, instalaci na S22+ a rozšíření o skener, výživu a mobilitu. Při další práci používej pro spolupráci s Gemini přímo `tools/Invoke-Gemini.ps1` přes oficiální přihlášený Antigravity CLI. Nepoužívej ovládání počítače pro běžná zadání. Posílej jen nutné technické podklady, kontroluj výsledky a neměň souběžně stejný soubor.
 
 ## Při implementaci
 

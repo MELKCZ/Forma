@@ -8,10 +8,11 @@
   "scripts": {
     "typecheck": "tsc --noEmit -p apps/mobile",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
-    "android": "npm run android -w apps/mobile"
+    "android": "npm run android -w apps/mobile",
+    "postinstall": "node tools/camera-preview.cjs"
   },
   "devDependencies": {
-    "typescript": "~6.0.3",
-    "@types/react": "~19.2.2"
+    "@types/react": "~19.2.2",
+    "typescript": "~6.0.3"
   }
 }

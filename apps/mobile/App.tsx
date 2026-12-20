@@ -1,2 +1,1 @@
-import {View} from 'react-native';
-export default function App(){return <View/>}
+export {default} from './src/Shell';

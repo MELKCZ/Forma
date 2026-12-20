@@ -1,5 +1,15 @@
 # 04 · Spolupráce s Antigravity a Gemini
 
+## Aktualizace pro fázi 2
+
+**Nyní používáme přímo CLI.** Níže uvedená kontrola GUI a chybějících příkazů popisuje původní audit. V průběhu implementace přibyl přenosný oficiální Antigravity CLI 1.6.0 v uživatelské složce pod `%LOCALAPPDATA%\Nigamax\tools\agy-1.6.0\agy.exe`. SHA-256 byl ověřen vůči WinGet Google.AntigravityCLI. Příkaz `agy login --status` vrátil 0 a skutečně proběhlo několik úloh s Gemini. Nebylo třeba získávat API klíč ani znovu přihlašovat účet.
+
+Z kořene projektu lze použít následující příklad. [Skript](../tools/Invoke-Gemini.ps1) používá [neinteraktivní režim](https://antigravity.google/docs/cli/headless/) s časovým limitem a standardními oprávněními. Spouštět pouze pro zamýšlený úkol. Volání využívají kvótu Antigravity. Výsledky nejsou automaticky správné, integrátor je kontroluje před uložením.
+
+```powershell
+.\tools\Invoke-Gemini.ps1 -Model gemini-4-hydrogen-high -Prompt 'Pouze přečti packages/domain/barcode.ts. Vrať tři hraniční testy. Neupravuj soubory.'
+```
+
 **Pro tento PC doporučuji používat už nainstalovaný Antigravity App.** Jedna konverzace má jeden úkol a vlastní Git worktree. Integrátor schvaluje rozhraní a jako jediný sestavuje Android. Při 16 GB RAM začít se dvěma souběžnými konverzacemi a jedním buildem. Obsah a testy lze řešit souběžně i bez dalších emulátorů.
 
 ## Co bylo ověřeno 18. 12. 2026

@@ -2,12 +2,14 @@
   "expo": {
     "name": "Forma",
     "slug": "forma",
-    "version": "0.1.0",
+    "scheme": "forma",
+    "version": "0.5.0",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
     "backgroundColor": "#080A0C",
     "android": {
       "package": "cz.forma.denik",
+      "versionCode": 5,
       "allowBackup": false,
       "blockedPermissions": [
         "android.permission.RECORD_AUDIO",
@@ -17,6 +19,7 @@
       ]
     },
     "plugins": [
+      ["expo-camera",{"recordAudioAndroid":false,"barcodeScannerEnabled":true}],
       [
         "expo-sqlite",
         {
@@ -27,3 +30,4 @@
     ]
   }
 }
+
