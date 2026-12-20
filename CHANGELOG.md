@@ -2,6 +2,15 @@
 
 Všechny významné změny v aplikaci **Forma** jsou zaznamenávány v tomto souboru.
 
+## [0.5.1] - 2026-12-20
+
+### Opraveno
+- **Okamžitý pád při startu na Android 15 / Xiaomi HyperOS (`ForegroundServiceDidNotStartInTimeException`)**:
+  - `Shell.tsx` nyní nevolá `syncWorkoutNotification()` dříve, než se dokončí načtení lokální SQLite databáze (`if (!loaded) return;`).
+  - `WorkoutNotificationModule.kt` při startu/aktualizaci oznámení z běžící aplikace používá `reactContext.startService(...)` s bezpečnou promocí uvnitř `WorkoutForegroundService` (`START_NOT_STICKY`), místo rizikového `startForegroundService()` + `startService(ACTION_STOP)`, které mohly spustit Android 15 FGS timeout crash při souběžném startu.
+  - `WorkoutNotificationModule.stop()` korektně volá `stopService(...)` a ruší notifikaci přímo přes `NotificationManager`.
+  - Přidán neexportovaný `WorkoutNotificationReceiver.kt` (`PendingIntent.getBroadcast`) pro bezpečné obnovení neodstranitelného oznámení bez volání služby na pozadí.
+
 ## [0.5.0] - 2026-12-20
 
 ### Přidáno

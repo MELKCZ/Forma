@@ -225,6 +225,7 @@ function ShellInner({
   }, [activeWorkout, activeWorkoutSets]);
 
   useEffect(() => {
+    if (!loaded) return;
     if (activeWorkout) {
       syncWorkoutNotification({
         name: activeWorkout.name,
@@ -236,7 +237,7 @@ function ShellInner({
       syncWorkoutNotification(null);
       setWorkoutModalOpen(false);
     }
-  }, [activeWorkout?.id, activeWorkout?.name, activeWorkout?.created, activeWorkoutSets.length, activeWorkoutMovesCount]);
+  }, [loaded, activeWorkout?.id, activeWorkout?.name, activeWorkout?.created, activeWorkoutSets.length, activeWorkoutMovesCount]);
 
   const openActiveWorkout = useCallback((moveName?: string | null, autoFin = false) => {
     setWorkoutInitialMove(moveName ?? null);

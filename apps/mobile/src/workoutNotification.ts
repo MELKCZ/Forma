@@ -25,15 +25,20 @@ export async function requestNotificationPermissionOnce(): Promise<void> {
   }
 }
 
+let lastSyncedActive: boolean | null = null;
+
 export function syncWorkoutNotification(
   active: { name: string; created: number; setsCount: number; movesCount: number } | null,
 ): void {
   if (Platform.OS !== 'android' || !mod) return;
   try {
     if (!active) {
+      if (lastSyncedActive === false) return;
+      lastSyncedActive = false;
       mod.stop();
       return;
     }
+    lastSyncedActive = true;
     const setsLabel =
       active.setsCount === 1 ? 'série' : active.setsCount >= 2 && active.setsCount <= 4 ? 'série' : 'sérií';
     const subtitle = `${active.movesCount} cviků · ${active.setsCount} ${setsLabel} · klepni pro návrat`;
