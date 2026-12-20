@@ -78,7 +78,8 @@ export type IconName =
   | 'bed'
   | 'image'
   | 'edit'
-  | 'grid';
+  | 'grid'
+  | 'bell';
 
 export type AppIconProps = {
   name: IconName;
@@ -640,6 +641,13 @@ export function AppIcon({
           <Rect x={13.5} y={3.5} width={7} height={7} rx={1.8} fill={fill} {...strokeProps} />
           <Rect x={3.5} y={13.5} width={7} height={7} rx={1.8} fill={fill} {...strokeProps} />
           <Rect x={13.5} y={13.5} width={7} height={7} rx={1.8} fill={fill} {...strokeProps} />
+        </Svg>
+      );
+    case 'bell':
+      return (
+        <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+          <Path d="M18 8.5A6 6 0 006 8.5c0 6.5-2.8 8-2.8 8h17.6S18 15 18 8.5z" fill={fill} {...strokeProps} />
+          <Path d="M13.8 20a2 2 0 01-3.6 0" {...strokeProps} />
         </Svg>
       );
   }

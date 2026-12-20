@@ -33,6 +33,8 @@ import {
   publishWorkoutToCloud,
   queuePendingCloudDelete,
   sendFriendRequestByHandle,
+  sendLiveSessionSignal,
+  type IncomingWorkoutInvite,
 } from './cloud';
 import { compressPhotoForCloud } from './photoCache';
 import { AppIcon, type IconName } from './icons';
@@ -55,6 +57,7 @@ import Growth from './Growth';
 import Scanner from './Scanner';
 import Settings from './Settings';
 import CalendarModal from './CalendarModal';
+import NotificationsModal from './NotificationsModal';
 import Onboarding from './Onboarding';
 
 type NavTab = {
@@ -179,7 +182,7 @@ function ShellInner({
   loaded: boolean;
   refresh: () => Promise<void>;
 }) {
-  const { prefs, theme, profile, reloadCloudSession, t } = useApp();
+  const { prefs, theme, profile, reloadCloudSession, inboxCount, refreshInbox, cloudProfileHandle, t } = useApp();
   const s = useMemo(() => makeStyles(theme), [theme]);
   const blurTargetRef = useRef<View | null>(null);
 
@@ -189,6 +192,7 @@ function ShellInner({
   const [draft, setDraft] = useState<Draft>();
   const [backup, setBackup] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
@@ -240,6 +244,84 @@ function ShellInner({
     setWorkoutModalOpen(true);
     void requestNotificationPermissionOnce();
   }, []);
+
+  const handleJoinWorkoutInvite = useCallback(
+    async (invite: IncomingWorkoutInvite) => {
+      const hostName = invite.hostProfile?.display_name ?? 'Přítel';
+      const myName = profile.displayName || cloudSession?.email?.split('@')[0] || 'Atlet';
+      const myHandle = cloudProfileHandle || profile.handle || undefined;
+
+      const joinWithSettings = async (targetWorkout?: Entry) => {
+        await sendLiveSessionSignal(invite.workout.id, {
+          t: 'join',
+          name: myName,
+          handle: myHandle,
+        });
+        let prevSettings: Record<string, unknown> = {};
+        if (targetWorkout?.settings) {
+          try {
+            const p = JSON.parse(targetWorkout.settings);
+            if (p && typeof p === 'object') prevSettings = p as Record<string, unknown>;
+          } catch {
+            // ignore
+          }
+        }
+        const liveSettings = JSON.stringify({
+          ...prevSettings,
+          liveRoomId: invite.roomId,
+          liveHostWorkoutId: invite.workout.id,
+          liveHostId: invite.workout.author_id,
+          liveHostName: hostName,
+          liveRole: 'guest',
+        });
+
+        if (targetWorkout) {
+          const { day: _d, created: _c, updated: _u, zone: _z, offset: _o, ...base } = targetWorkout;
+          const seen = new Set<string>();
+          const mergedMoves: string[] = [];
+          for (const mv of [...(targetWorkout.moves ?? []), ...invite.cleanMoves]) {
+            const k = mv.trim().toLowerCase();
+            if (mv.trim() && !seen.has(k)) {
+              seen.add(k);
+              mergedMoves.push(mv.trim());
+            }
+          }
+          await store.save(targetWorkout.day, {
+            ...base,
+            kind: 'workout',
+            moves: mergedMoves,
+            settings: liveSettings,
+          });
+        } else {
+          await store.save(dayKey(), {
+            kind: 'workout',
+            name: invite.workout.title || 'Společný trénink',
+            moves: invite.cleanMoves,
+            settings: liveSettings,
+          });
+        }
+        await refresh();
+        await refreshInbox();
+        setNotificationsOpen(false);
+        go(2);
+        openActiveWorkout(null);
+      };
+
+      if (activeWorkout) {
+        appAlert(
+          'Připojit probíhající trénink?',
+          `Už máš spuštěný trénink „${activeWorkout.name}“. Chceš ho propojit se společným tréninkem od ${hostName} a doplnit chybějící cviky?`,
+          [
+            { text: 'Zrušit', style: 'cancel' },
+            { text: 'Propojit', onPress: () => void joinWithSettings(activeWorkout) },
+          ],
+        );
+        return;
+      }
+      await joinWithSettings();
+    },
+    [activeWorkout, cloudProfileHandle, cloudSession?.email, openActiveWorkout, profile.displayName, profile.handle, refresh, refreshInbox, store],
+  );
 
   const deleteWorkoutWithSets = async (workoutId: string) => {
     const target = all.find((e) => e.id === workoutId);
@@ -467,12 +549,30 @@ function ShellInner({
           </Pressable>
         </View>
 
+        {prefs.visibility.social && (
+          <Pressable
+            style={s.settingsBtn}
+            accessibilityLabel="Oznámení a pozvánky"
+            onPress={() => {
+              void refreshInbox();
+              setNotificationsOpen(true);
+            }}
+          >
+            <AppIcon name="bell" size={19} color={inboxCount > 0 ? theme.accent : theme.text} />
+            {inboxCount > 0 && (
+              <View style={[s.bellBadge, { backgroundColor: theme.danger }]}>
+                <Text style={s.bellBadgeTxt}>{inboxCount > 9 ? '9+' : inboxCount}</Text>
+              </View>
+            )}
+          </Pressable>
+        )}
+
         <Pressable
           style={s.settingsBtn}
           accessibilityLabel={t('settingsTitle')}
           onPress={() => setSettingsOpen(true)}
         >
-          <AppIcon name="settings" size={20} color={theme.text} />
+          <AppIcon name="settings" size={19} color={theme.text} />
         </Pressable>
       </View>
 
@@ -515,7 +615,14 @@ function ShellInner({
               <Food {...props} openScan={() => setScan(true)} />
             )
           ) : tab === 2 ? (
-            <Gym {...props} openActiveWorkout={openActiveWorkout} />
+            <Gym
+              {...props}
+              openActiveWorkout={openActiveWorkout}
+              onOpenNotifications={() => {
+                void refreshInbox();
+                setNotificationsOpen(true);
+              }}
+            />
           ) : tab === 3 ? (
             <Progress {...props} />
           ) : (
@@ -694,6 +801,14 @@ function ShellInner({
         />
       )}
 
+      {notificationsOpen && (
+        <NotificationsModal
+          onJoinWorkoutInvite={handleJoinWorkoutInvite}
+          onOpenFriends={() => go(2)}
+          onClose={() => setNotificationsOpen(false)}
+        />
+      )}
+
       {(onboardingOpen || shouldAutoShowOnboarding) && (
         <Onboarding
           all={all}
@@ -796,25 +911,39 @@ const makeStyles = (theme: AppTheme) =>
       height: 44,
       paddingHorizontal: 2,
     },
-    dateStep: { width: 34, height: 42, alignItems: 'center', justifyContent: 'center' },
+    dateStep: { width: 28, height: 42, alignItems: 'center', justifyContent: 'center' },
     dateCenter: {
       flexDirection: 'row',
       alignItems: 'center',
-      gap: 5,
-      paddingHorizontal: 6,
+      gap: 4,
+      paddingHorizontal: 4,
       height: 42,
-      maxWidth: 118,
+      maxWidth: 108,
     },
     settingsBtn: {
-      width: 44,
-      height: 44,
-      borderRadius: 14,
+      width: 40,
+      height: 40,
+      borderRadius: 13,
       backgroundColor: theme.card,
       borderWidth: 1,
       borderColor: theme.border,
       alignItems: 'center',
       justifyContent: 'center',
     },
+    bellBadge: {
+      position: 'absolute',
+      top: -4,
+      right: -4,
+      minWidth: 18,
+      height: 18,
+      borderRadius: 9,
+      paddingHorizontal: 4,
+      alignItems: 'center',
+      justifyContent: 'center',
+      borderWidth: 1.5,
+      borderColor: theme.bg,
+    },
+    bellBadgeTxt: { color: '#FFFFFF', fontSize: 10, fontWeight: '900' },
     subTabRow: {
       marginHorizontal: 14,
       marginBottom: 8,

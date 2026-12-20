@@ -6,23 +6,26 @@ import {
   Platform,
   Pressable,
   ScrollView,
-  Share,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import * as SecureStore from 'expo-secure-store';
 import type { Draft, Entry, ScreenProps } from '@forma/domain';
+import {
+  computeLiveRoomParticipants,
+  encodeLiveSessionMeta,
+  type LiveParticipantView,
+} from '@forma/domain/liveSession';
 import { weightMultiplier } from '@forma/domain/prediction';
 import { useApp } from './AppContext';
 import {
   deleteCloudWorkout,
-  fetchLiveFriendWorkouts,
+  fetchLiveRoomState,
   getProfilesByIds,
   isCloudConfigured,
   listFriendships,
+  sendLiveSessionSignal,
   upsertLiveCloudWorkout,
   type CloudWorkoutRecord,
   type PublicProfile,
@@ -33,7 +36,6 @@ import { AppIcon } from './icons';
 import Library from './Library';
 import LiveSets, { LiveStats } from './LiveSets';
 import { hexToRgba, LiquidGlassSheen } from './Motion';
-import Party from './Party';
 import ExercisePreview from './ExercisePreview';
 import { Finish } from './Social';
 import type { AppTheme } from './theme';
@@ -54,71 +56,40 @@ const uniq = (list: string[]): string[] => {
   return out;
 };
 
-type SharedRoom = {
-  friends: string[];
-  addedMoves: { name: string; owner: string }[];
-  hidden?: Record<string, string[]>;
-  adopted?: Record<string, string[]>;
-  friendSets?: Record<string, Record<string, unknown[]>>;
+type WorkoutLiveCfg = {
+  liveRoomId?: string;
+  liveHostWorkoutId?: string;
+  liveHostId?: string;
+  liveHostName?: string;
+  liveRole?: 'host' | 'guest';
+  liveCloudId?: string;
+  liveInvitedIds?: string[];
 };
 
-const ROOM_CHUNK = 1800;
-const roomKeyFor = (id: string) => `forma_party_${id.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
-
-async function loadSharedRoom(workoutId: string): Promise<SharedRoom> {
-  const key = roomKeyFor(workoutId);
+const parseWorkoutSettings = (raw?: string): Record<string, unknown> => {
+  if (!raw) return {};
   try {
-    const metaRaw = await SecureStore.getItemAsync(`${key}.meta`);
-    let raw: string | null = null;
-    if (metaRaw) {
-      const count = (JSON.parse(metaRaw) as { chunks?: number }).chunks ?? 0;
-      const parts: string[] = [];
-      for (let i = 0; i < count; i += 1) {
-        const part = await SecureStore.getItemAsync(`${key}.c${i}`);
-        if (part == null) return { friends: [], addedMoves: [] };
-        parts.push(part);
-      }
-      raw = parts.join('');
-    } else {
-      raw = await SecureStore.getItemAsync(key);
-    }
-    if (!raw) return { friends: [], addedMoves: [] };
-    const p = JSON.parse(raw) as Partial<SharedRoom>;
-    return {
-      friends: Array.isArray(p.friends) ? p.friends.filter((x): x is string => typeof x === 'string') : [],
-      addedMoves: Array.isArray(p.addedMoves)
-        ? p.addedMoves.filter((x): x is { name: string; owner: string } => Boolean(x && typeof x.name === 'string' && typeof x.owner === 'string'))
-        : [],
-      hidden: p.hidden,
-      adopted: p.adopted,
-      friendSets: p.friendSets,
-    };
+    const p = JSON.parse(raw);
+    return p && typeof p === 'object' ? (p as Record<string, unknown>) : {};
   } catch {
-    return { friends: [], addedMoves: [] };
+    return {};
   }
-}
+};
 
-async function saveSharedRoom(workoutId: string, data: SharedRoom): Promise<void> {
-  const key = roomKeyFor(workoutId);
-  try {
-    const raw = JSON.stringify(data);
-    let prev = 0;
-    try {
-      const m = await SecureStore.getItemAsync(`${key}.meta`);
-      if (m) prev = (JSON.parse(m) as { chunks?: number }).chunks ?? 0;
-    } catch {
-      prev = 0;
-    }
-    const chunks = Math.max(1, Math.ceil(raw.length / ROOM_CHUNK));
-    for (let i = 0; i < chunks; i += 1) {
-      await SecureStore.setItemAsync(`${key}.c${i}`, raw.slice(i * ROOM_CHUNK, (i + 1) * ROOM_CHUNK));
-    }
-    await SecureStore.setItemAsync(`${key}.meta`, JSON.stringify({ chunks }));
-    for (let i = chunks; i < prev; i += 1) await SecureStore.deleteItemAsync(`${key}.c${i}`);
-  } catch {
-    // non-fatal offline fallback
-  }
-}
+const readLiveCfg = (raw?: string): WorkoutLiveCfg => {
+  const o = parseWorkoutSettings(raw);
+  return {
+    liveRoomId: typeof o.liveRoomId === 'string' ? o.liveRoomId : undefined,
+    liveHostWorkoutId: typeof o.liveHostWorkoutId === 'string' ? o.liveHostWorkoutId : undefined,
+    liveHostId: typeof o.liveHostId === 'string' ? o.liveHostId : undefined,
+    liveHostName: typeof o.liveHostName === 'string' ? o.liveHostName : undefined,
+    liveRole: o.liveRole === 'host' || o.liveRole === 'guest' ? o.liveRole : undefined,
+    liveCloudId: typeof o.liveCloudId === 'string' ? o.liveCloudId : undefined,
+    liveInvitedIds: Array.isArray(o.liveInvitedIds)
+      ? o.liveInvitedIds.filter((x): x is string => typeof x === 'string')
+      : [],
+  };
+};
 
 const initialsOf = (name: string) => {
   const clean = name.trim();
@@ -134,7 +105,10 @@ const fmtDay = (d: string) => {
   return p.length === 3 ? `${Number(p[2])}. ${Number(p[1])}.` : d;
 };
 
-const toWorkoutDraft = (w: Entry, patch: Partial<Pick<Draft, 'name' | 'moves' | 'ended'>>): Draft => {
+const toWorkoutDraft = (
+  w: Entry,
+  patch: Partial<Pick<Draft, 'name' | 'moves' | 'ended' | 'settings'>>,
+): Draft => {
   const { day: _d, created: _c, updated: _u, zone: _z, offset: _o, ...base } = w;
   return { ...base, ...patch, kind: 'workout', name: patch.name ?? base.name };
 };
@@ -166,64 +140,48 @@ export default function ActiveWorkoutModal({
   onDiscard: () => Promise<void>;
   onFinish: (name: string, settings: string) => Promise<void>;
 }): React.ReactElement {
-  const { theme, cloudSession } = useApp();
+  const { theme, cloudSession, profile, cloudProfileHandle } = useApp();
   const s = useMemo(() => makeStyles(theme), [theme]);
 
+  const liveCfg = useMemo(() => readLiveCfg(workout.settings), [workout.settings]);
   const [focusedMove, setFocusedMove] = useState<string | null>(initialMove ?? null);
   const [focusedDraftCount, setFocusedDraftCount] = useState(0);
   const donePulse = useRef(new Animated.Value(0)).current;
   const [libraryMode, setLibraryMode] = useState<'pick' | 'detail' | null>(null);
   const [detailTarget, setDetailTarget] = useState<string | undefined>(undefined);
   const [finishOpen, setFinishOpen] = useState(false);
-  const [partyOpen, setPartyOpen] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
-  const [sharedRoom, setSharedRoom] = useState<SharedRoom>({ friends: [], addedMoves: [] });
-  const [roomLoaded, setRoomLoaded] = useState(false);
   const [cloudFriends, setCloudFriends] = useState<PublicProfile[]>([]);
   const [friendsLoading, setFriendsLoading] = useState(false);
-  const [partnerDraft, setPartnerDraft] = useState('');
-  const [liveFriendWorkouts, setLiveFriendWorkouts] = useState<CloudWorkoutRecord[]>([]);
-  const [liveFriendProfiles, setLiveFriendProfiles] = useState<Record<string, PublicProfile>>({});
-  const [liveSharing, setLiveSharing] = useState(false);
-  const liveCloudIdRef = useRef<string | null>(null);
+  const [inviteBusyId, setInviteBusyId] = useState<string | null>(null);
+  const [roomParticipants, setRoomParticipants] = useState<LiveParticipantView[]>([]);
+  const [inviteFeedback, setInviteFeedback] = useState<string>('');
+  const liveCloudIdRef = useRef<string | null>(liveCfg.liveCloudId ?? null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    let alive = true;
-    setRoomLoaded(false);
-    void loadSharedRoom(workout.id).then((data) => {
-      if (!alive) return;
-      setSharedRoom(data);
-      setRoomLoaded(true);
-    });
-    return () => {
-      alive = false;
-    };
-  }, [workout.id, partyOpen]);
+    if (liveCfg.liveCloudId) liveCloudIdRef.current = liveCfg.liveCloudId;
+  }, [liveCfg.liveCloudId]);
 
-  useEffect(() => {
-    if (!roomLoaded) return;
-    void saveSharedRoom(workout.id, sharedRoom);
-  }, [workout.id, roomLoaded, sharedRoom]);
+  const myDisplayName = useMemo(
+    () => profile.displayName || cloudSession?.email?.split('@')[0] || 'Já',
+    [profile.displayName, cloudSession?.email],
+  );
+  const activeInvitedIds = liveCfg.liveInvitedIds ?? [];
+  const isHostSharing = liveCfg.liveRole === 'host' && activeInvitedIds.length > 0;
+  const isGuestSession = liveCfg.liveRole === 'guest' && Boolean(liveCfg.liveHostWorkoutId);
+  const isSharedActive = isHostSharing || isGuestSession;
 
-  const refreshFriendsAndLive = async () => {
+  const refreshFriends = async () => {
     if (!isCloudConfigured() || !cloudSession) return;
     setFriendsLoading(true);
     try {
-      const [rows, live] = await Promise.all([
-        listFriendships(),
-        fetchLiveFriendWorkouts().catch(() => [] as CloudWorkoutRecord[]),
-      ]);
+      const rows = await listFriendships();
       const friendIds = rows
         .filter((r) => r.status === 'accepted')
         .map((r) => (r.requester_id === cloudSession.user_id ? r.addressee_id : r.requester_id));
-      const allIds = Array.from(new Set([...friendIds, ...live.map((w) => w.author_id)]));
-      const profs = allIds.length > 0 ? await getProfilesByIds(allIds) : [];
-      const pMap: Record<string, PublicProfile> = {};
-      for (const p of profs) pMap[p.id] = p;
-      setCloudFriends(friendIds.map((id) => pMap[id]).filter((p): p is PublicProfile => Boolean(p)));
-      setLiveFriendProfiles(pMap);
-      setLiveFriendWorkouts(live.filter((w) => w.author_id !== cloudSession.user_id));
+      const profs = friendIds.length > 0 ? await getProfilesByIds(friendIds) : [];
+      setCloudFriends(profs);
     } catch {
       // offline-first safe
     } finally {
@@ -233,34 +191,17 @@ export default function ActiveWorkoutModal({
 
   useEffect(() => {
     if (!inviteOpen) return;
-    void refreshFriendsAndLive();
+    setInviteFeedback('');
+    void refreshFriends();
   }, [inviteOpen, cloudSession?.user_id]);
 
-  const moveOwnerMap = useMemo(() => {
-    const m = new Map<string, string>();
-    for (const item of sharedRoom.addedMoves) {
-      m.set(item.name.toLowerCase(), item.owner);
-    }
-    return m;
-  }, [sharedRoom.addedMoves]);
-
-  const inviteMember = (rawName: string) => {
-    const clean = rawName.trim();
-    if (!clean) return;
-    setSharedRoom((prev) => {
-      if (prev.friends.some((f) => f.toLowerCase() === clean.toLowerCase())) return prev;
-      return { ...prev, friends: [...prev.friends, clean] };
-    });
+  const persistLiveSettings = async (patch: Partial<WorkoutLiveCfg>) => {
+    const prev = parseWorkoutSettings(workout.settings);
+    const next = { ...prev, ...patch };
+    await save(toWorkoutDraft(workout, { settings: JSON.stringify(next) }));
   };
 
-  const removeMember = (name: string) => {
-    setSharedRoom((prev) => ({
-      ...prev,
-      friends: prev.friends.filter((f) => f !== name),
-    }));
-  };
-
-  const addMoveWithOwner = async (name: string, owner = 'Já') => {
+  const addMoveFromPartner = async (name: string, ownerName: string) => {
     const clean = name.trim();
     if (!clean || clean.length > 96) {
       appAlert('Neplatný název', 'Použij název cviku do 96 znaků.');
@@ -268,10 +209,7 @@ export default function ActiveWorkoutModal({
     }
     const nextMoves = uniq([...activeMoves, clean]);
     await save(toWorkoutDraft(workout, { moves: nextMoves }));
-    setSharedRoom((prev) => {
-      if (prev.addedMoves.some((x) => x.name.toLowerCase() === clean.toLowerCase())) return prev;
-      return { ...prev, addedMoves: [...prev.addedMoves, { name: clean, owner }] };
-    });
+    appAlert('Cvik přidán', `Přidal jsi „${clean}“ ze společného tréninku (${ownerName}).`);
   };
 
   useEffect(() => {
@@ -304,9 +242,8 @@ export default function ActiveWorkoutModal({
     [workout.moves, activeSets],
   );
 
-  useEffect(() => {
-    if (!liveSharing || !isCloudConfigured() || !cloudSession) return;
-    const movesFormatted = activeMoves.map((mv) => {
+  const buildMovesFormatted = () =>
+    activeMoves.map((mv) => {
       const mSets = activeSets.filter((x) => x.name.toLowerCase() === mv.toLowerCase());
       const mult = weightMultiplier(mv);
       const desc = mSets
@@ -322,30 +259,187 @@ export default function ActiveWorkoutModal({
         .join(', ');
       return desc ? `${mv} · ${desc}` : mv;
     });
-    const volumeKg = Math.round(
-      activeSets.reduce(
-        (acc, st) =>
-          st.setType !== 'warmup' && st.kg && st.reps
-            ? acc + st.kg * weightMultiplier(st.name) * st.reps
-            : acc,
-        0,
+
+  const currentVolumeKg = useMemo(
+    () =>
+      Math.round(
+        activeSets.reduce(
+          (acc, st) =>
+            st.setType !== 'warmup' && st.kg && st.reps
+              ? acc + st.kg * weightMultiplier(st.name) * st.reps
+              : acc,
+          0,
+        ),
       ),
-    );
-    void upsertLiveCloudWorkout(liveCloudIdRef.current, {
+    [activeSets],
+  );
+
+  const publishLiveSnapshot = async (overrideInvitedIds?: string[], overrideRole?: 'host' | 'guest') => {
+    if (!isCloudConfigured() || !cloudSession) return '';
+    const role = overrideRole ?? liveCfg.liveRole ?? 'host';
+    const invitedIds = overrideInvitedIds ?? activeInvitedIds;
+    const roomId =
+      role === 'guest'
+        ? (liveCfg.liveRoomId ?? liveCfg.liveHostWorkoutId ?? 'self')
+        : (liveCfg.liveRoomId ?? liveCloudIdRef.current ?? 'self');
+
+    const metaText = encodeLiveSessionMeta({
+      v: 1,
+      roomId,
+      role,
+      hostName: role === 'host' ? myDisplayName : (liveCfg.liveHostName ?? 'Hostitel'),
+      invitedIds: role === 'host' ? invitedIds : [],
+    });
+
+    const id = await upsertLiveCloudWorkout(liveCloudIdRef.current, {
       title: workout.name,
       day: workout.day,
-      volume_kg: volumeKg,
+      volume_kg: currentVolumeKg,
       sets_count: activeSets.length,
-      moves_json: movesFormatted,
+      public_text: metaText,
+      moves_json: buildMovesFormatted(),
       visibility: 'friends',
-    })
-      .then((id) => {
-        if (id) liveCloudIdRef.current = id;
-      })
-      .catch(() => {
-        // Offline-first: never block active workout
+    });
+    if (id) liveCloudIdRef.current = id;
+    return id;
+  };
+
+  // Auto-sync own LIVE row whenever exercises or sets change during an active shared workout
+  useEffect(() => {
+    if (!isSharedActive || !isCloudConfigured() || !cloudSession) return;
+    void publishLiveSnapshot().catch(() => {
+      // Offline-first: never block active workout
+    });
+  }, [isSharedActive, activeMoves, activeSets, workout.name, workout.day, cloudSession?.user_id]);
+
+  // Real-time 5s polling of participants inside THIS shared room only
+  useEffect(() => {
+    if (!isSharedActive || !isCloudConfigured() || !cloudSession) {
+      setRoomParticipants([]);
+      return;
+    }
+    const hostWorkoutId = isGuestSession
+      ? (liveCfg.liveHostWorkoutId ?? '')
+      : (liveCloudIdRef.current ?? liveCfg.liveCloudId ?? '');
+    const roomId = isGuestSession
+      ? (liveCfg.liveRoomId ?? hostWorkoutId)
+      : (liveCfg.liveRoomId ?? hostWorkoutId);
+    if (!hostWorkoutId) return;
+
+    let alive = true;
+    const poll = async () => {
+      try {
+        const res = await fetchLiveRoomState(roomId, hostWorkoutId);
+        if (!alive) return;
+        const computed = computeLiveRoomParticipants({
+          hostWorkout: res.hostWorkout,
+          roomRows: res.roomRows,
+          signals: res.signals,
+          profilesById: res.profilesById,
+        });
+        setRoomParticipants(computed);
+      } catch {
+        // Offline safe
+      }
+    };
+    void poll();
+    const timer = setInterval(() => void poll(), 5000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [isSharedActive, isGuestSession, liveCfg.liveHostWorkoutId, liveCfg.liveRoomId, liveCfg.liveCloudId, cloudSession?.user_id, activeInvitedIds.length]);
+
+  const handleToggleInviteFriend = async (friend: PublicProfile) => {
+    if (!isCloudConfigured() || !cloudSession) {
+      appAlert('Přihlášení', 'Pro pozvání přítele se přihlas v Nastavení → Účet.');
+      return;
+    }
+    if (inviteBusyId) return;
+    setInviteBusyId(friend.id);
+    setInviteFeedback('');
+    try {
+      const alreadyInvited = activeInvitedIds.includes(friend.id);
+      const nextInvited = alreadyInvited
+        ? activeInvitedIds.filter((id) => id !== friend.id)
+        : [...activeInvitedIds, friend.id];
+
+      if (nextInvited.length === 0) {
+        if (liveCloudIdRef.current) {
+          await deleteCloudWorkout(liveCloudIdRef.current).catch(() => {});
+          liveCloudIdRef.current = null;
+        }
+        await persistLiveSettings({
+          liveRole: undefined,
+          liveCloudId: undefined,
+          liveRoomId: undefined,
+          liveHostWorkoutId: undefined,
+          liveInvitedIds: [],
+        });
+        setRoomParticipants([]);
+        setInviteFeedback(`Pozvánka pro @${friend.handle} zrušena.`);
+      } else {
+        const cid = await publishLiveSnapshot(nextInvited, 'host');
+        const resolvedRoom = liveCfg.liveRoomId ?? cid;
+        await persistLiveSettings({
+          liveRole: 'host',
+          liveCloudId: cid || liveCloudIdRef.current || undefined,
+          liveRoomId: resolvedRoom || undefined,
+          liveHostWorkoutId: cid || liveCloudIdRef.current || undefined,
+          liveHostName: myDisplayName,
+          liveInvitedIds: nextInvited,
+        });
+        setInviteFeedback(
+          alreadyInvited
+            ? `Pozvánka pro @${friend.handle} zrušena.`
+            : `Pozvánka odeslána uživateli @${friend.handle} — uvidí ji ve svém zvonku Oznámení.`,
+        );
+      }
+    } catch {
+      appAlert('Chyba', 'Pozvánku se nepodařilo odeslat. Zkontroluj připojení k internetu.');
+    } finally {
+      setInviteBusyId(null);
+    }
+  };
+
+  const handleLeaveOrEndShared = async () => {
+    try {
+      if (isGuestSession && liveCfg.liveHostWorkoutId) {
+        await sendLiveSessionSignal(liveCfg.liveHostWorkoutId, {
+          t: 'leave',
+          name: myDisplayName,
+          handle: cloudProfileHandle || profile.handle || undefined,
+        }).catch(() => {});
+      }
+      if (liveCloudIdRef.current) {
+        await deleteCloudWorkout(liveCloudIdRef.current).catch(() => {});
+        liveCloudIdRef.current = null;
+      }
+      await persistLiveSettings({
+        liveRole: undefined,
+        liveCloudId: undefined,
+        liveRoomId: undefined,
+        liveHostWorkoutId: undefined,
+        liveHostId: undefined,
+        liveHostName: undefined,
+        liveInvitedIds: [],
       });
-  }, [liveSharing, activeMoves, activeSets, workout.name, workout.day, cloudSession?.user_id]);
+      setRoomParticipants([]);
+      setInviteOpen(false);
+    } catch {
+      appAlert('Chyba', 'Nepodařilo se ukončit sdílení.');
+    }
+  };
+
+  const joinedPartners = useMemo(
+    () => roomParticipants.filter((p) => p.status === 'joined' && p.userId !== cloudSession?.user_id),
+    [roomParticipants, cloudSession?.user_id],
+  );
+  const pendingPartners = useMemo(
+    () => roomParticipants.filter((p) => p.status === 'invited'),
+    [roomParticipants],
+  );
+  const partnerCountLabel = joinedPartners.length > 0 ? `Parťáci (${joinedPartners.length + 1})` : isSharedActive ? 'Parťáci · Čeká' : 'Parťáci';
 
   const prevByName = useMemo(() => {
     const groups = new Map<string, Map<string, Entry[]>>();
@@ -418,10 +512,6 @@ export default function ActiveWorkoutModal({
           void (async () => {
             for (const st of toDelete) await remove(st.id);
             await save(toWorkoutDraft(workout, { moves: next }));
-            setSharedRoom((prev) => ({
-              ...prev,
-              addedMoves: prev.addedMoves.filter((x) => x.name.toLowerCase() !== name.toLowerCase()),
-            }));
             if (focusedMove?.toLowerCase() === name.toLowerCase()) setFocusedMove(null);
           })()
             .catch(() => appAlert('Chyba', 'Cvik nelze odebrat.'))
@@ -525,11 +615,43 @@ export default function ActiveWorkoutModal({
 
             <Pressable
               onPress={() => setInviteOpen(true)}
-              style={[s.iconBtn, sharedRoom.friends.length > 0 && { borderColor: theme.accentBorder, backgroundColor: theme.accentSoft }]}
+              style={[
+                s.partnersPill,
+                joinedPartners.length > 0 && {
+                  borderColor: theme.recoveryFresh,
+                  backgroundColor: hexToRgba(theme.recoveryFresh, 0.16),
+                },
+                joinedPartners.length === 0 && isSharedActive && {
+                  borderColor: theme.warn,
+                  backgroundColor: hexToRgba(theme.warn, 0.14),
+                },
+              ]}
               hitSlop={6}
-              accessibilityLabel="Pozvat přátele do tréninku"
+              accessibilityLabel="Parťáci a společný trénink"
             >
-              <AppIcon name="users" size={18} color={theme.accent} />
+              <View
+                style={[
+                  s.partnerDot,
+                  {
+                    backgroundColor:
+                      joinedPartners.length > 0
+                        ? theme.recoveryFresh
+                        : isSharedActive
+                          ? theme.warn
+                          : theme.accent,
+                  },
+                ]}
+              />
+              <Text
+                style={[
+                  s.partnersPillTxt,
+                  joinedPartners.length > 0 && { color: theme.recoveryFresh },
+                  joinedPartners.length === 0 && isSharedActive && { color: theme.warn },
+                ]}
+                numberOfLines={1}
+              >
+                {partnerCountLabel}
+              </Text>
             </Pressable>
 
             <Pressable
@@ -548,32 +670,59 @@ export default function ActiveWorkoutModal({
               doneMoves={doneMovesCount}
               totalMoves={activeMoves.length}
             />
-            {sharedRoom.friends.length > 0 && (
+            {isSharedActive && (
               <ScrollView
                 horizontal
                 showsHorizontalScrollIndicator={false}
                 contentContainerStyle={{ gap: 6, alignItems: 'center' }}
               >
-                {['Já', ...sharedRoom.friends].map((member, idx) => (
-                  <View
-                    key={`${member}-${idx}`}
-                    style={[
-                      s.memberPill,
-                      idx === 0 && { borderColor: theme.accentBorder, backgroundColor: theme.accentSoft },
-                    ]}
-                  >
-                    <View style={[s.memberAvatar, idx === 0 && { backgroundColor: theme.accent }]}>
-                      <Text style={[s.memberAvatarTxt, idx === 0 && { color: theme.onAccent }]}>
-                        {initialsOf(member)}
-                      </Text>
-                    </View>
-                    <Text style={s.memberName} numberOfLines={1}>{member}</Text>
+                <Pressable
+                  onPress={() => setInviteOpen(true)}
+                  style={[s.memberPill, { borderColor: theme.accentBorder, backgroundColor: theme.accentSoft }]}
+                >
+                  <View style={[s.memberAvatar, { backgroundColor: theme.accent }]}>
+                    <Text style={[s.memberAvatarTxt, { color: theme.onAccent }]}>
+                      {initialsOf(myDisplayName)}
+                    </Text>
                   </View>
-                ))}
-                <Pressable onPress={() => setInviteOpen(true)} style={s.memberAddBtn}>
-                  <AppIcon name="userPlus" size={13} color={theme.accent} />
-                  <Text style={s.memberAddTxt}>Pozvat</Text>
+                  <Text style={s.memberName} numberOfLines={1}>
+                    Já{isHostSharing ? ' (Hostitel)' : ''}
+                  </Text>
                 </Pressable>
+                {roomParticipants
+                  .filter((p) => p.userId !== cloudSession?.user_id && p.status !== 'declined' && p.status !== 'left')
+                  .map((p) => {
+                    const isLive = p.status === 'joined' || p.status === 'host';
+                    const col = isLive ? theme.recoveryFresh : theme.warn;
+                    return (
+                      <Pressable
+                        key={p.userId}
+                        onPress={() => setInviteOpen(true)}
+                        style={[
+                          s.memberPill,
+                          {
+                            borderColor: hexToRgba(col, 0.6),
+                            backgroundColor: hexToRgba(col, 0.12),
+                          },
+                        ]}
+                      >
+                        <View style={[s.memberAvatar, { backgroundColor: col }]}>
+                          <Text style={[s.memberAvatarTxt, { color: '#07130C' }]}>
+                            {initialsOf(p.displayName)}
+                          </Text>
+                        </View>
+                        <Text style={[s.memberName, { color: col }]} numberOfLines={1}>
+                          {p.displayName} · {isLive ? 'Připojen' : 'Čeká…'}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                {isHostSharing && (
+                  <Pressable onPress={() => setInviteOpen(true)} style={s.memberAddBtn}>
+                    <AppIcon name="userPlus" size={13} color={theme.accent} />
+                    <Text style={s.memberAddTxt}>Pozvat</Text>
+                  </Pressable>
+                )}
               </ScrollView>
             )}
           </View>
@@ -629,9 +778,6 @@ export default function ActiveWorkoutModal({
                     {focusedEx
                       ? `${focusedEx.equipment} · ${focusedEx.primary.map((m) => muscles[m] ?? m).join(', ')}`
                       : 'Vlastní cvik'}
-                    {sharedRoom.friends.length > 0
-                      ? ` · Přidal: ${moveOwnerMap.get(focusedMove.toLowerCase()) ?? 'Já'}`
-                      : ''}
                   </Text>
                   {focusedPrev && (
                     <Text style={s.prevMeta}>
@@ -708,48 +854,50 @@ export default function ActiveWorkoutModal({
               contentContainerStyle={s.overviewContent}
               keyboardShouldPersistTaps="handled"
             >
-              <View style={{ flexDirection: 'row', gap: 8 }}>
-                <Pressable
-                  style={({ pressed }) => [s.partyBanner, { flex: 1 }, pressed && { opacity: 0.85 }]}
-                  onPress={() => setInviteOpen(true)}
-                >
-                  <AppIcon name="userPlus" size={17} color={theme.accent} />
-                  <View style={{ flex: 1, minWidth: 0 }}>
-                    <Text style={s.partyTitle} numberOfLines={1}>
-                      {sharedRoom.friends.length > 0
-                        ? `Společný (${sharedRoom.friends.length + 1})`
-                        : 'Pozvat přátele'}
-                    </Text>
-                    <Text style={s.partySub} numberOfLines={1}>
-                      {sharedRoom.friends.length > 0 ? 'Spravovat členy & sdílení' : 'Sdílet & převzít cviky'}
-                    </Text>
-                  </View>
-                </Pressable>
-                {isCloudConfigured() && cloudSession && (
-                  <Pressable
-                    onPress={() => {
-                      const next = !liveSharing;
-                      setLiveSharing(next);
-                      if (!next && liveCloudIdRef.current) {
-                        const cid = liveCloudIdRef.current;
-                        liveCloudIdRef.current = null;
-                        void deleteCloudWorkout(cid).catch(() => {});
-                      }
-                    }}
-                    style={[
-                      s.partyBanner,
-                      liveSharing
-                        ? { borderColor: theme.recoveryFresh, backgroundColor: theme.recoveryFresh + '22' }
-                        : { borderColor: theme.border, backgroundColor: theme.card },
-                    ]}
-                  >
-                    <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: liveSharing ? theme.recoveryFresh : theme.textDim }} />
-                    <Text style={{ color: theme.text, fontSize: 12.5, fontWeight: '800' }}>
-                      {liveSharing ? 'Živě ZAP' : 'Sdílet živě'}
-                    </Text>
-                  </Pressable>
-                )}
-              </View>
+              <Pressable
+                style={({ pressed }) => [
+                  s.partyBanner,
+                  joinedPartners.length > 0 && {
+                    borderColor: theme.recoveryFresh,
+                    backgroundColor: hexToRgba(theme.recoveryFresh, 0.14),
+                  },
+                  joinedPartners.length === 0 && isSharedActive && {
+                    borderColor: theme.warn,
+                    backgroundColor: hexToRgba(theme.warn, 0.12),
+                  },
+                  pressed && { opacity: 0.85 },
+                ]}
+                onPress={() => setInviteOpen(true)}
+              >
+                <AppIcon
+                  name={isSharedActive ? 'users' : 'userPlus'}
+                  size={17}
+                  color={
+                    joinedPartners.length > 0
+                      ? theme.recoveryFresh
+                      : isSharedActive
+                        ? theme.warn
+                        : theme.accent
+                  }
+                />
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text style={s.partyTitle} numberOfLines={1}>
+                    {joinedPartners.length > 0
+                      ? `Společný trénink · ${joinedPartners.length + 1} živě`
+                      : isSharedActive
+                        ? isGuestSession
+                          ? `Připojen u: ${liveCfg.liveHostName ?? 'Přítel'}`
+                          : `Pozvánka odeslána (${pendingPartners.length || activeInvitedIds.length} čeká)`
+                        : 'Pozvat parťáka do tréninku'}
+                  </Text>
+                  <Text style={s.partySub} numberOfLines={1}>
+                    {isSharedActive
+                      ? 'Zobrazit účastníky, živé série a správu'
+                      : 'Přítel dostane pozvánku do svého zvonku Oznámení'}
+                  </Text>
+                </View>
+                <AppIcon name="chevronRight" size={16} color={theme.textMuted} />
+              </Pressable>
 
               {activeMoves.length === 0 ? (
                 <View style={s.emptyCard}>
@@ -838,13 +986,6 @@ export default function ActiveWorkoutModal({
                                 <Text style={s.countTxt}>{fmtInt(vol)} kg</Text>
                               </View>
                             )}
-                            {sharedRoom.friends.length > 0 && (
-                              <View style={[s.countChip, { borderColor: theme.accentBorder }]}>
-                                <Text style={[s.countTxt, { color: theme.accent }]}>
-                                  Přidal: {moveOwnerMap.get(moveName.toLowerCase()) ?? 'Já'}
-                                </Text>
-                              </View>
-                            )}
                           </View>
                         </View>
                         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
@@ -920,177 +1061,224 @@ export default function ActiveWorkoutModal({
                 <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
                   <View style={{ flex: 1 }}>
                     <Text style={s.inviteTitle}>Společný trénink</Text>
-                    <Text style={s.inviteSub}>Pozvi přátele · stejné přehledné UI</Text>
+                    <Text style={s.inviteSub}>
+                      {isGuestSession
+                        ? `Jsi připojený u: ${liveCfg.liveHostName ?? 'Přítel'}`
+                        : isHostSharing
+                          ? 'Pozvánky jsou aktivní · stav se aktualizuje každých 5 s'
+                          : 'Pošli pozvánku příteli — přijde mu do zvonku Oznámení'}
+                    </Text>
                   </View>
                   <Pressable onPress={() => setInviteOpen(false)} hitSlop={8}>
                     <AppIcon name="close" size={20} color={theme.textMuted} />
                   </Pressable>
                 </View>
 
-                <ScrollView style={{ maxHeight: 460 }} contentContainerStyle={{ gap: 12, paddingBottom: 12 }}>
-                  {sharedRoom.friends.length > 0 && (
-                    <View style={s.inviteCard}>
-                      <Text style={s.inviteKicker}>V TOMTO TRÉNINKU ({sharedRoom.friends.length + 1})</Text>
-                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                        <View style={[s.memberPill, { borderColor: theme.accentBorder, backgroundColor: theme.accentSoft }]}>
-                          <Text style={s.memberName}>Já</Text>
-                        </View>
-                        {sharedRoom.friends.map((f) => (
-                          <Pressable key={f} style={s.memberPill} onPress={() => removeMember(f)}>
-                            <Text style={s.memberName}>{f}</Text>
-                            <AppIcon name="close" size={12} color={theme.textMuted} />
-                          </Pressable>
-                        ))}
-                      </View>
+                <ScrollView style={{ maxHeight: 480 }} contentContainerStyle={{ gap: 12, paddingBottom: 14 }}>
+                  {Boolean(inviteFeedback) && (
+                    <View
+                      style={{
+                        backgroundColor: theme.accentSoft,
+                        borderWidth: 1,
+                        borderColor: theme.accentBorder,
+                        borderRadius: 12,
+                        padding: 10,
+                      }}
+                    >
+                      <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '700' }}>
+                        {inviteFeedback}
+                      </Text>
                     </View>
                   )}
 
-                  <View style={s.inviteCard}>
-                    <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <Text style={s.inviteKicker}>MOJI PŘÁTELÉ</Text>
-                      {isCloudConfigured() && cloudSession && (
-                        <Pressable onPress={() => void refreshFriendsAndLive()} hitSlop={6}>
-                          <AppIcon name="refresh" size={15} color={theme.accent} />
-                        </Pressable>
+                  {/* Section 1: Real participants and live status */}
+                  {isSharedActive && (
+                    <View style={s.inviteCard}>
+                      <Text style={s.inviteKicker}>ÚČASTNÍCI TOHOTO TRÉNINKU</Text>
+                      {roomParticipants.length === 0 ? (
+                        <Text style={s.inviteSub}>Načítám aktuální stav místnosti…</Text>
+                      ) : (
+                        roomParticipants.map((p) => {
+                          const isMe = p.userId === cloudSession?.user_id;
+                          const statusMeta =
+                            p.status === 'host'
+                              ? { label: 'Hostitel', color: theme.accent }
+                              : p.status === 'joined'
+                                ? { label: 'Připojen · živě', color: theme.recoveryFresh }
+                                : p.status === 'invited'
+                                  ? { label: 'Čeká na přijetí', color: theme.warn }
+                                  : p.status === 'declined'
+                                    ? { label: 'Odmítl', color: theme.danger }
+                                    : { label: 'Odpojil se', color: theme.textMuted };
+                          const canShowMoves = !isMe && (p.status === 'joined' || p.status === 'host') && p.moves.length > 0;
+                          return (
+                            <View
+                              key={p.userId}
+                              style={{
+                                backgroundColor: theme.surfaceSubtle,
+                                borderWidth: 1,
+                                borderColor: hexToRgba(statusMeta.color, 0.35),
+                                borderRadius: 13,
+                                padding: 10,
+                                gap: 7,
+                              }}
+                            >
+                              <View style={s.friendRow}>
+                                <View
+                                  style={[
+                                    s.friendAvatar,
+                                    { backgroundColor: hexToRgba(statusMeta.color, 0.2), borderColor: statusMeta.color, borderWidth: 1 },
+                                  ]}
+                                >
+                                  <Text style={[s.friendAvatarTxt, { color: statusMeta.color }]}>
+                                    {initialsOf(p.displayName)}
+                                  </Text>
+                                </View>
+                                <View style={{ flex: 1, minWidth: 0 }}>
+                                  <Text style={s.friendName} numberOfLines={1}>
+                                    {p.displayName}{isMe ? ' (Ty)' : ''}
+                                  </Text>
+                                  <Text style={[s.friendHandle, { color: statusMeta.color, fontWeight: '700' }]} numberOfLines={1}>
+                                    {statusMeta.label}
+                                    {(p.status === 'joined' || p.status === 'host')
+                                      ? ` · ${p.setsCount} sérií · ${fmtInt(p.volumeKg)} kg`
+                                      : ''}
+                                  </Text>
+                                </View>
+                              </View>
+
+                              {canShowMoves && (
+                                <View style={{ gap: 5 }}>
+                                  {p.moves.map((mv, idx) => {
+                                    const alreadyHave = activeMoves.some((m) => m.toLowerCase() === mv.name.toLowerCase());
+                                    return (
+                                      <View
+                                        key={`${p.userId}-${idx}`}
+                                        style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}
+                                      >
+                                        <View style={{ flex: 1, minWidth: 0 }}>
+                                          <Text style={{ color: theme.text, fontSize: 12.5, fontWeight: '700' }} numberOfLines={1}>
+                                            {mv.name}
+                                          </Text>
+                                          {Boolean(mv.summary) && (
+                                            <Text style={{ color: theme.textMuted, fontSize: 11 }} numberOfLines={1}>
+                                              {mv.summary}
+                                            </Text>
+                                          )}
+                                        </View>
+                                        {!alreadyHave && (
+                                          <Pressable
+                                            style={s.liveMoveChip}
+                                            onPress={() => void addMoveFromPartner(mv.name, p.displayName)}
+                                          >
+                                            <Text style={s.liveMoveTxt}>+ Přidat mně</Text>
+                                          </Pressable>
+                                        )}
+                                      </View>
+                                    );
+                                  })}
+                                </View>
+                              )}
+                            </View>
+                          );
+                        })
                       )}
                     </View>
-                    {!isCloudConfigured() || !cloudSession ? (
-                      <Text style={s.inviteSub}>
-                        Pro seznam online přátel se přihlas v Nastavení → Účet. Lokálního parťáka můžeš přidat níže.
-                      </Text>
-                    ) : friendsLoading ? (
-                      <Text style={s.inviteSub}>Načítám přátele…</Text>
-                    ) : cloudFriends.length === 0 ? (
-                      <Text style={s.inviteSub}>Zatím žádní přijatí přátelé. Přidej je v sekci Trénink → Přátelé.</Text>
-                    ) : (
-                      cloudFriends.map((fr) => {
-                        const lbl = fr.display_name || `@${fr.handle}`;
-                        const invited = sharedRoom.friends.some((x) => x.toLowerCase() === lbl.toLowerCase());
-                        return (
-                          <View key={fr.id} style={s.friendRow}>
-                            <View style={s.friendAvatar}>
-                              <Text style={s.friendAvatarTxt}>{initialsOf(lbl)}</Text>
-                            </View>
-                            <View style={{ flex: 1, minWidth: 0 }}>
-                              <Text style={s.friendName} numberOfLines={1}>{fr.display_name}</Text>
-                              <Text style={s.friendHandle} numberOfLines={1}>@{fr.handle}</Text>
-                            </View>
-                            <Pressable
-                              onPress={() => (invited ? removeMember(lbl) : inviteMember(lbl))}
-                              style={[s.inviteBtn, invited && s.inviteBtnOn]}
-                            >
-                              <Text style={[s.inviteBtnTxt, invited && { color: theme.accent }]}>
-                                {invited ? 'Pozváno' : 'Pozvat'}
-                              </Text>
-                            </Pressable>
-                          </View>
-                        );
-                      })
-                    )}
-                  </View>
+                  )}
 
-                  <View style={s.inviteCard}>
-                    <Text style={s.inviteKicker}>PŘIDAT PARŤÁKA RUČNĚ</Text>
-                    <View style={{ flexDirection: 'row', gap: 8 }}>
-                      <TextInput
-                        value={partnerDraft}
-                        onChangeText={setPartnerDraft}
-                        placeholder="Jméno parťáka…"
-                        placeholderTextColor={theme.textDim}
-                        style={s.partnerInput}
-                        onSubmitEditing={() => {
-                          inviteMember(partnerDraft);
-                          setPartnerDraft('');
-                        }}
-                      />
-                      <Pressable
-                        style={s.inviteBtn}
-                        onPress={() => {
-                          inviteMember(partnerDraft);
-                          setPartnerDraft('');
-                        }}
-                      >
-                        <Text style={s.inviteBtnTxt}>Přidat</Text>
-                      </Pressable>
-                    </View>
-                  </View>
-
-                  {liveFriendWorkouts.length > 0 && (
+                  {/* Section 2: Host invites real accepted friends */}
+                  {!isGuestSession && (
                     <View style={s.inviteCard}>
-                      <Text style={s.inviteKicker}>PRÁVĚ CVIČÍ ({liveFriendWorkouts.length})</Text>
-                      {liveFriendWorkouts.map((lw) => {
-                        const pr = liveFriendProfiles[lw.author_id];
-                        const owner = pr?.display_name ?? 'Přítel';
-                        const movesArr = Array.isArray(lw.moves_json) ? lw.moves_json : [];
-                        return (
-                          <View key={lw.id} style={{ gap: 5, paddingTop: 4 }}>
-                            <Text style={s.friendName} numberOfLines={1}>
-                              {owner} · {lw.title}
-                            </Text>
-                            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                              {movesArr.slice(0, 6).map((rawMove, idx) => {
-                                const moveName = String(rawMove).split(' · ')[0].trim();
-                                if (!moveName) return null;
-                                return (
-                                  <Pressable
-                                    key={`${lw.id}-${idx}`}
-                                    style={s.liveMoveChip}
-                                    onPress={() => {
-                                      void addMoveWithOwner(moveName, owner).then(() => {
-                                        appAlert('Cvik přidán', `Přidal jsi „${moveName}“ (od ${owner}).`);
-                                      });
-                                    }}
-                                  >
-                                    <Text style={s.liveMoveTxt} numberOfLines={1}>+ {moveName}</Text>
-                                  </Pressable>
-                                );
-                              })}
+                      <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <Text style={s.inviteKicker}>POZVAT PŘÍTELE</Text>
+                        {isCloudConfigured() && cloudSession && (
+                          <Pressable onPress={() => void refreshFriends()} hitSlop={6}>
+                            <AppIcon name="refresh" size={15} color={theme.accent} />
+                          </Pressable>
+                        )}
+                      </View>
+                      {!isCloudConfigured() || !cloudSession ? (
+                        <Text style={s.inviteSub}>
+                          Pro společný trénink s přáteli se nejprve přihlas v Nastavení → Účet.
+                        </Text>
+                      ) : friendsLoading ? (
+                        <Text style={s.inviteSub}>Načítám přátele…</Text>
+                      ) : cloudFriends.length === 0 ? (
+                        <Text style={s.inviteSub}>
+                          Zatím nemáš žádné přijaté přátele. Přidej si je v sekci Trénink → Přátelé.
+                        </Text>
+                      ) : (
+                        cloudFriends.map((fr) => {
+                          const pInfo = roomParticipants.find((x) => x.userId === fr.id);
+                          const isJoined = pInfo?.status === 'joined';
+                          const isInvited = activeInvitedIds.includes(fr.id);
+                          const isRowBusy = inviteBusyId === fr.id;
+                          return (
+                            <View key={fr.id} style={s.friendRow}>
+                              <View style={s.friendAvatar}>
+                                <Text style={s.friendAvatarTxt}>{initialsOf(fr.display_name)}</Text>
+                              </View>
+                              <View style={{ flex: 1, minWidth: 0 }}>
+                                <Text style={s.friendName} numberOfLines={1}>{fr.display_name}</Text>
+                                <Text style={s.friendHandle} numberOfLines={1}>@{fr.handle}</Text>
+                              </View>
+                              {isJoined ? (
+                                <View
+                                  style={[
+                                    s.inviteBtn,
+                                    {
+                                      backgroundColor: hexToRgba(theme.recoveryFresh, 0.16),
+                                      borderColor: theme.recoveryFresh,
+                                      borderWidth: 1,
+                                    },
+                                  ]}
+                                >
+                                  <Text style={[s.inviteBtnTxt, { color: theme.recoveryFresh }]}>Připojen</Text>
+                                </View>
+                              ) : (
+                                <Pressable
+                                  disabled={isRowBusy}
+                                  onPress={() => void handleToggleInviteFriend(fr)}
+                                  style={[
+                                    s.inviteBtn,
+                                    isInvited && s.inviteBtnOn,
+                                    isRowBusy && { opacity: 0.5 },
+                                  ]}
+                                >
+                                  <Text style={[s.inviteBtnTxt, isInvited && { color: theme.warn }]}>
+                                    {isRowBusy ? '…' : isInvited ? 'Čeká · Zrušit' : 'Poslat pozvánku'}
+                                  </Text>
+                                </Pressable>
+                              )}
                             </View>
-                          </View>
-                        );
-                      })}
+                          );
+                        })
+                      )}
                     </View>
                   )}
 
-                  <View style={{ flexDirection: 'row', gap: 8 }}>
+                  {/* Section 3: Clear exit/stop sharing action */}
+                  {isSharedActive && (
                     <Pressable
-                      style={[s.secondaryBtn, { flex: 1, flexDirection: 'row', gap: 6, minHeight: 44 }]}
-                      onPress={() => {
-                        void Share.share({
-                          title: workout.name,
-                          message: `Přidej se ke mně ve Formě na trénink: ${workout.name}`,
-                        }).catch(() => {});
-                      }}
+                      onPress={() => void handleLeaveOrEndShared()}
+                      style={[
+                        s.secondaryBtn,
+                        {
+                          borderColor: theme.dangerBorder,
+                          backgroundColor: theme.dangerBg,
+                          minHeight: 44,
+                        },
+                      ]}
                     >
-                      <AppIcon name="share" size={15} color={theme.accent} />
-                      <Text style={[s.secondaryBtnTxt, { fontSize: 13 }]}>Sdílet pozvánku</Text>
+                      <Text style={{ color: theme.danger, fontSize: 13.5, fontWeight: '800' }}>
+                        {isGuestSession ? 'Opustit společný trénink' : 'Ukončit sdílení'}
+                      </Text>
                     </Pressable>
-                    <Pressable
-                      style={[s.secondaryBtn, { flex: 1, flexDirection: 'row', gap: 6, minHeight: 44 }]}
-                      onPress={() => {
-                        setInviteOpen(false);
-                        setPartyOpen(true);
-                      }}
-                    >
-                      <AppIcon name="users" size={15} color={theme.text} />
-                      <Text style={[s.secondaryBtnTxt, { fontSize: 13 }]}>Série parťáka</Text>
-                    </Pressable>
-                  </View>
+                  )}
                 </ScrollView>
               </Pressable>
             </Pressable>
           </Modal>
-        )}
-
-        {partyOpen && (
-          <Party
-            workout={workout}
-            sets={activeSets}
-            onClose={() => setPartyOpen(false)}
-            onAdopt={async (name) => {
-              await save(toWorkoutDraft(workout, { moves: uniq([...activeMoves, name]) }));
-            }}
-          />
         )}
 
         {finishOpen && (
@@ -1101,6 +1289,12 @@ export default function ActiveWorkoutModal({
             onCancel={() => setFinishOpen(false)}
             onDiscard={async () => {
               setFinishOpen(false);
+              if (isGuestSession && liveCfg.liveHostWorkoutId) {
+                void sendLiveSessionSignal(liveCfg.liveHostWorkoutId, {
+                  t: 'leave',
+                  name: myDisplayName,
+                }).catch(() => {});
+              }
               if (liveCloudIdRef.current) {
                 void deleteCloudWorkout(liveCloudIdRef.current).catch(() => {});
                 liveCloudIdRef.current = null;
@@ -1109,6 +1303,12 @@ export default function ActiveWorkoutModal({
             }}
             onFinish={async (name, settings) => {
               setFinishOpen(false);
+              if (isGuestSession && liveCfg.liveHostWorkoutId) {
+                void sendLiveSessionSignal(liveCfg.liveHostWorkoutId, {
+                  t: 'leave',
+                  name: myDisplayName,
+                }).catch(() => {});
+              }
               if (liveCloudIdRef.current) {
                 void deleteCloudWorkout(liveCloudIdRef.current).catch(() => {});
                 liveCloudIdRef.current = null;
@@ -1167,6 +1367,27 @@ const makeStyles = (theme: AppTheme) =>
       borderRadius: 19,
       alignItems: 'center',
       justifyContent: 'center',
+    },
+    partnersPill: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 5,
+      paddingHorizontal: 10,
+      height: 36,
+      borderRadius: 18,
+      backgroundColor: theme.card,
+      borderWidth: 1,
+      borderColor: theme.border,
+    },
+    partnerDot: {
+      width: 7,
+      height: 7,
+      borderRadius: 4,
+    },
+    partnersPillTxt: {
+      color: theme.text,
+      fontSize: 12,
+      fontWeight: '800',
     },
     finishTxt: { color: theme.onAccent, fontSize: 13.5, fontWeight: '800' },
     overviewContent: { padding: 14, gap: 10, paddingBottom: 34 },

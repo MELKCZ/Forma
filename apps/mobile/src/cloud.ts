@@ -5,6 +5,14 @@ import {
   normalizeCloudHandle,
   stripPhotoFromMoves,
 } from '@forma/domain/cloudMedia';
+import {
+  decodeLiveSessionMeta,
+  decodeLiveSignal,
+  encodeLiveSignal,
+  filterPendingWorkoutInvites,
+  type LiveSessionSignal,
+  type LiveSignalRecord,
+} from '@forma/domain/liveSession';
 
 export type PublicProfile = {
   id: string;
@@ -880,4 +888,128 @@ export async function fetchLiveFriendWorkouts(): Promise<CloudWorkoutRecord[]> {
     { method: 'GET' },
     session.access_token,
   );
+}
+
+export type IncomingWorkoutInvite = {
+  workout: CloudWorkoutRecord;
+  roomId: string;
+  hostProfile?: PublicProfile;
+  cleanMoves: string[];
+  invitedCount: number;
+};
+
+export async function sendLiveSessionSignal(
+  hostWorkoutId: string,
+  signal: Omit<LiveSessionSignal, 'ts'>,
+): Promise<void> {
+  if (!hostWorkoutId) return;
+  await addCloudComment(hostWorkoutId, encodeLiveSignal(signal));
+}
+
+export async function fetchLiveRoomState(
+  roomId: string,
+  hostWorkoutId: string,
+): Promise<{
+  hostWorkout: CloudWorkoutRecord | null;
+  roomRows: CloudWorkoutRecord[];
+  signals: LiveSignalRecord[];
+  profilesById: Record<string, PublicProfile>;
+}> {
+  if (!isCloudConfigured() || !hostWorkoutId) {
+    return { hostWorkout: null, roomRows: [], signals: [], profilesById: {} };
+  }
+  const session = await refreshCloudSession();
+  if (!session) {
+    return { hostWorkout: null, roomRows: [], signals: [], profilesById: {} };
+  }
+  const since = new Date(Date.now() - 6 * 3600000).toISOString();
+  const [liveRows, rawComments] = await Promise.all([
+    restFetch<CloudWorkoutRecord[]>(
+      `public_workouts?category=eq.LIVE&created_at=gte.${encodeURIComponent(since)}&order=created_at.desc&limit=30`,
+      { method: 'GET' },
+      session.access_token,
+    ).catch(() => [] as CloudWorkoutRecord[]),
+    fetchCloudComments(hostWorkoutId).catch(() => [] as CloudCommentRecord[]),
+  ]);
+
+  const roomRows = liveRows.filter((row) => {
+    if (row.id === hostWorkoutId) return true;
+    const meta = decodeLiveSessionMeta(row.public_text);
+    return Boolean(meta && meta.roomId === roomId);
+  });
+  const hostWorkout =
+    roomRows.find((r) => r.id === hostWorkoutId) ??
+    liveRows.find((r) => r.id === hostWorkoutId) ??
+    null;
+
+  const signals: LiveSignalRecord[] = [];
+  for (const c of rawComments) {
+    const decoded = decodeLiveSignal(c.body);
+    if (decoded) {
+      signals.push({ author_id: c.author_id, signal: decoded, created_at: c.created_at });
+    }
+  }
+
+  const hostMeta = decodeLiveSessionMeta(hostWorkout?.public_text);
+  const idSet = new Set<string>();
+  if (hostWorkout) idSet.add(hostWorkout.author_id);
+  for (const r of roomRows) idSet.add(r.author_id);
+  for (const s of signals) idSet.add(s.author_id);
+  for (const inv of hostMeta?.invitedIds ?? []) idSet.add(inv);
+
+  const profs = idSet.size > 0 ? await getProfilesByIds(Array.from(idSet)).catch(() => [] as PublicProfile[]) : [];
+  const profilesById: Record<string, PublicProfile> = {};
+  for (const p of profs) profilesById[p.id] = p;
+
+  return { hostWorkout, roomRows, signals, profilesById };
+}
+
+export async function fetchIncomingLiveWorkoutInvites(
+  activeRoomId?: string | null,
+): Promise<IncomingWorkoutInvite[]> {
+  if (!isCloudConfigured()) return [];
+  const session = await refreshCloudSession();
+  if (!session) return [];
+  const liveRows = await fetchLiveFriendWorkouts();
+  const candidateRows = liveRows.filter((row) => {
+    const meta = decodeLiveSessionMeta(row.public_text);
+    return Boolean(meta && meta.role === 'host' && meta.invitedIds.includes(session.user_id));
+  });
+  if (candidateRows.length === 0) return [];
+
+  const signalsByWorkoutId: Record<string, LiveSignalRecord[]> = {};
+  await Promise.all(
+    candidateRows.map(async (row) => {
+      const comments = await fetchCloudComments(row.id).catch(() => [] as CloudCommentRecord[]);
+      const list: LiveSignalRecord[] = [];
+      for (const c of comments) {
+        const decoded = decodeLiveSignal(c.body);
+        if (decoded) {
+          list.push({ author_id: c.author_id, signal: decoded, created_at: c.created_at });
+        }
+      }
+      signalsByWorkoutId[row.id] = list;
+    }),
+  );
+
+  const pending = filterPendingWorkoutInvites({
+    myUserId: session.user_id,
+    hostLiveRows: candidateRows,
+    signalsByWorkoutId,
+    activeRoomId,
+  });
+  if (pending.length === 0) return [];
+
+  const hostIds = Array.from(new Set(pending.map((p) => p.workout.author_id)));
+  const hostProfs = await getProfilesByIds(hostIds).catch(() => [] as PublicProfile[]);
+  const hostMap = new Map<string, PublicProfile>();
+  for (const p of hostProfs) hostMap.set(p.id, p);
+
+  return pending.map((p) => ({
+    workout: p.workout,
+    roomId: p.roomId,
+    hostProfile: hostMap.get(p.workout.author_id),
+    cleanMoves: p.cleanMoves,
+    invitedCount: p.meta.invitedIds.length,
+  }));
 }

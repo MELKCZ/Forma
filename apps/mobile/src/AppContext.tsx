@@ -24,11 +24,22 @@ import {
 } from '@forma/domain/preferences';
 import {
   ensureOwnProfileSynced,
+  fetchIncomingLiveWorkoutInvites,
   getCloudSession,
+  getProfilesByIds,
   isCloudConfigured,
+  listFriendships,
   refreshCloudSession,
+  type CloudFriendship,
+  type IncomingWorkoutInvite,
+  type PublicProfile,
   type StoredSession,
 } from './cloud';
+
+export type IncomingFriendRequest = {
+  friendship: CloudFriendship;
+  profile?: PublicProfile;
+};
 import { appAlert } from './DialogContext';
 import {
   readConnectedWearables,
@@ -69,6 +80,10 @@ export type AppContextValue = {
   cloudProfileHandle: string | null;
   cloudProfileError: string | null;
   cloudProfileSyncing: boolean;
+  incomingFriendRequests: IncomingFriendRequest[];
+  incomingWorkoutInvites: IncomingWorkoutInvite[];
+  inboxCount: number;
+  inboxLoading: boolean;
   wearables: WearableScanResult;
   watchSnap: WatchDashboardSnapshot | null;
   watchBusy: boolean;
@@ -81,6 +96,7 @@ export type AppContextValue = {
   ) => Promise<void>;
   reloadCloudSession: () => Promise<StoredSession | null>;
   syncOwnProfileNow: () => Promise<string | null>;
+  refreshInbox: () => Promise<void>;
   refreshWatchSilent: () => Promise<void>;
   connectWatchBluetooth: () => Promise<void>;
   syncWatchNow: (saveFn?: (draft: Draft) => Promise<Entry>) => Promise<void>;
@@ -97,6 +113,10 @@ const fallbackValue: AppContextValue = {
   cloudProfileHandle: null,
   cloudProfileError: null,
   cloudProfileSyncing: false,
+  incomingFriendRequests: [],
+  incomingWorkoutInvites: [],
+  inboxCount: 0,
+  inboxLoading: false,
   wearables: EMPTY_WEARABLES,
   watchSnap: null,
   watchBusy: false,
@@ -105,6 +125,7 @@ const fallbackValue: AppContextValue = {
   updateProfile: async () => undefined,
   reloadCloudSession: async () => null,
   syncOwnProfileNow: async () => null,
+  refreshInbox: async () => undefined,
   refreshWatchSilent: async () => undefined,
   connectWatchBluetooth: async () => undefined,
   syncWatchNow: async () => undefined,
@@ -154,6 +175,9 @@ export function AppProvider({
   const [cloudProfileHandle, setCloudProfileHandle] = useState<string | null>(null);
   const [cloudProfileError, setCloudProfileError] = useState<string | null>(null);
   const [cloudProfileSyncing, setCloudProfileSyncing] = useState(false);
+  const [incomingFriendRequests, setIncomingFriendRequests] = useState<IncomingFriendRequest[]>([]);
+  const [incomingWorkoutInvites, setIncomingWorkoutInvites] = useState<IncomingWorkoutInvite[]>([]);
+  const [inboxLoading, setInboxLoading] = useState(false);
   const lastProfileSyncSigRef = useRef<string>('');
 
   // Shared Watch & Health Connect live snapshot (visible across Today, Progress, Growth)
@@ -167,6 +191,8 @@ export function AppProvider({
     if (!s) {
       setCloudProfileHandle(null);
       setCloudProfileError(null);
+      setIncomingFriendRequests([]);
+      setIncomingWorkoutInvites([]);
       lastProfileSyncSigRef.current = '';
     }
     return s;
@@ -383,6 +409,64 @@ export function AppProvider({
     [prefs.locale],
   );
 
+  const activeLiveRoomId = useMemo(() => {
+    const activeW = all.find((e) => e.kind === 'workout' && !e.ended);
+    if (!activeW?.settings) return null;
+    try {
+      const cfg = JSON.parse(activeW.settings) as { liveRoomId?: unknown };
+      return typeof cfg.liveRoomId === 'string' && cfg.liveRoomId.trim() ? cfg.liveRoomId.trim() : null;
+    } catch {
+      return null;
+    }
+  }, [all]);
+
+  const refreshInbox = useCallback(async () => {
+    if (!isCloudConfigured() || !cloudSession) {
+      setIncomingFriendRequests([]);
+      setIncomingWorkoutInvites([]);
+      return;
+    }
+    setInboxLoading(true);
+    try {
+      const [friendships, invites] = await Promise.all([
+        listFriendships().catch(() => [] as CloudFriendship[]),
+        fetchIncomingLiveWorkoutInvites(activeLiveRoomId).catch(() => [] as IncomingWorkoutInvite[]),
+      ]);
+      const pendingReqs = friendships.filter(
+        (f) => f.status === 'pending' && f.addressee_id === cloudSession.user_id,
+      );
+      const reqIds = Array.from(new Set(pendingReqs.map((r) => r.requester_id)));
+      const reqProfs = reqIds.length > 0 ? await getProfilesByIds(reqIds).catch(() => [] as PublicProfile[]) : [];
+      const reqMap = new Map<string, PublicProfile>();
+      for (const p of reqProfs) reqMap.set(p.id, p);
+      setIncomingFriendRequests(pendingReqs.map((f) => ({ friendship: f, profile: reqMap.get(f.requester_id) })));
+      setIncomingWorkoutInvites(invites);
+    } catch {
+      // Offline-safe: keep existing inbox state
+    } finally {
+      setInboxLoading(false);
+    }
+  }, [activeLiveRoomId, cloudSession]);
+
+  useEffect(() => {
+    if (!isCloudConfigured() || !cloudSession) return;
+    void refreshInbox();
+    const timer = setInterval(() => {
+      void refreshInbox();
+    }, 15000);
+    const subState = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        void refreshInbox();
+      }
+    });
+    return () => {
+      clearInterval(timer);
+      subState.remove();
+    };
+  }, [cloudSession, refreshInbox]);
+
+  const inboxCount = incomingFriendRequests.length + incomingWorkoutInvites.length;
+
   const value = useMemo<AppContextValue>(
     () => ({
       prefs,
@@ -394,6 +478,10 @@ export function AppProvider({
       cloudProfileHandle,
       cloudProfileError,
       cloudProfileSyncing,
+      incomingFriendRequests,
+      incomingWorkoutInvites,
+      inboxCount,
+      inboxLoading,
       wearables,
       watchSnap,
       watchBusy,
@@ -402,6 +490,7 @@ export function AppProvider({
       updateProfile,
       reloadCloudSession,
       syncOwnProfileNow,
+      refreshInbox,
       refreshWatchSilent,
       connectWatchBluetooth,
       syncWatchNow,
@@ -417,6 +506,10 @@ export function AppProvider({
       cloudProfileHandle,
       cloudProfileError,
       cloudProfileSyncing,
+      incomingFriendRequests,
+      incomingWorkoutInvites,
+      inboxCount,
+      inboxLoading,
       wearables,
       watchSnap,
       watchBusy,
@@ -425,6 +518,7 @@ export function AppProvider({
       updateProfile,
       reloadCloudSession,
       syncOwnProfileNow,
+      refreshInbox,
       refreshWatchSilent,
       connectWatchBluetooth,
       syncWatchNow,

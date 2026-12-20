@@ -119,9 +119,12 @@ const buildPreset = (session: string, name: string, last?: Entry, ex?: Exercise)
 };
 
 export default function Gym(
-  props: ScreenProps & { openActiveWorkout?: (moveName?: string | null) => void },
+  props: ScreenProps & {
+    openActiveWorkout?: (moveName?: string | null) => void;
+    onOpenNotifications?: () => void;
+  },
 ) {
-  const { prefs, theme, profile, cloudSession } = useApp();
+  const { prefs, theme, profile, cloudSession, incomingWorkoutInvites } = useApp();
   const s = useMemo(() => makeStyles(theme), [theme]);
   const { day, entries, all, save, remove, edit, add } = props;
   const [busy, setBusy] = useState(false);
@@ -416,6 +419,31 @@ export default function Gym(
 
   return (
     <View style={s.screen}>
+      {showFriendsTab && incomingWorkoutInvites.length > 0 && (
+        <Pressable
+          style={[
+            s.activeStrip,
+            {
+              backgroundColor: theme.recoveryFresh + '1F',
+              borderColor: theme.recoveryFresh + '66',
+            },
+          ]}
+          onPress={() => props.onOpenNotifications?.()}
+          accessibilityRole="button"
+        >
+          <View style={[s.liveDot, { backgroundColor: theme.recoveryFresh }]} />
+          <View style={{ flex: 1 }}>
+            <Text style={[s.activeStripTxt, { color: theme.recoveryFresh }]} numberOfLines={1}>
+              Pozvánka do tréninku ({incomingWorkoutInvites.length})
+            </Text>
+            <Text style={s.mutedSm} numberOfLines={1}>
+              {(incomingWorkoutInvites[0].hostProfile?.display_name ?? 'Přítel')} · {incomingWorkoutInvites[0].workout.title}
+            </Text>
+          </View>
+          <Text style={[s.activeStripLink, { color: theme.recoveryFresh }]}>Otevřít</Text>
+          <AppIcon name="chevronRight" size={16} color={theme.recoveryFresh} />
+        </Pressable>
+      )}
       {active && (
         <Pressable
           style={s.activeStrip}

@@ -2,6 +2,29 @@
 
 Všechny významné změny v aplikaci **Forma** jsou zaznamenávány v tomto souboru.
 
+## [0.5.0] - 2026-12-20
+
+### Přidáno
+- **Menu Oznámení (`NotificationsModal.tsx`, ikona zvonku v horní liště `Shell.tsx`)**:
+  - Sjednocená schránka s živým odznakem počtu nepřečtených položek (poll každých 15 s + obnova při návratu do aplikace).
+  - **Pozvánky do společného tréninku** s náhledem hostitele i cviků a tlačítky **Připojit se k tréninku** / **Odmítnout**.
+  - **Žádosti o přátelství** s tlačítky **Přijmout** / **Odmítnout** na jedno klepnutí.
+  - Výrazný banner **Pozvánka do tréninku** v záložce **Trénink**, když tě přítel právě zve.
+- **Skutečné obousměrné sdílené tréninky (`packages/domain/liveSession.ts`, `ActiveWorkoutModal.tsx`)**:
+  - Protokol místností a stavových signálů (`join` / `decline` / `leave`) přes Supabase.
+  - Nové čitelné tlačítko **Parťáci** (s počtem připojených a živou zelenou/oranžovou tečkou) místo nejasné ikonky dvou postav.
+  - Přehled **Účastníci tohoto tréninku** ukazuje reálné stavy (`Hostitel`, `Připojen · živě` se sériemi a objemem, `Čeká na přijetí`, `Odmítl`, `Odpojil se`) a sdílení cviků jen od skutečně připojených parťáků.
+  - Možnost zrušit pozvánku, opustit společný trénink (host) nebo ukončit sdílení bez ztráty lokálních dat.
+- **Neodstranitelné OS oznámení probíhajícího tréninku (`WorkoutForegroundService.kt`, `WorkoutNotificationModule.kt`, `AndroidManifest.xml`)**:
+  - Android Foreground Service (`specialUse`) s `FLAG_ONGOING_EVENT | FLAG_NO_CLEAR`, živým časovačem a automatickým obnovením přes `setDeleteIntent` při pokusu o swipnutí pryč na Android 14+.
+  - Oznámení zmizí až po skutečném dokončení nebo zrušení tréninku.
+
+### Změněno
+- Z `ActiveWorkoutModal.tsx` odstraněny matoucí staré prvky (ruční lokální přidávání neexistujících jmen, tlačítko `Série parťáka` na starý `Party` modal a seznam nesouvisejících cvičících přátel).
+
+### Testy
+- Přidány unit testy `tests/live_session.test.mjs` pokrývající kódování metadat/signálů, přechody stavů účastníků a filtrování pozvánek.
+
 ## [0.4.0] - 2026-12-20
 
 ### Přidáno
