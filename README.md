@@ -49,8 +49,8 @@ docs/                  # Architektura, rešerše a roadmapa
 
 ### Instalace a ověření
 ```powershell
-git clone <URL_REPOZITARE>
-cd Nigamax
+git clone https://github.com/MELKCZ/Forma.git
+cd Forma
 npm.cmd ci
 Copy-Item apps/mobile/.env.example apps/mobile/.env.local
 # (volitelné) vyplň EXPO_PUBLIC_SUPABASE_URL a EXPO_PUBLIC_SUPABASE_ANON_KEY
