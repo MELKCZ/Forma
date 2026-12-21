@@ -2,6 +2,18 @@
 
 Všechny významné změny v aplikaci **Forma** jsou zaznamenávány v tomto souboru.
 
+## [0.6.1] - 2026-12-21
+
+### Přidáno
+- **7 nových 3D náhledů cviků ve stylu Lyfta (celkem 21/40, 512×512 q84)**:
+  - `Seated Cable Row`, `Seated Machine Row`, `Dumbbell Shrug`, `Back Extension`, `EZ-Bar Curl`, `Dumbbell Hammer Curl`, `Rope Triceps Pushdown`.
+  - Zbývajících 19 cviků čeká na obnovení kvóty generátoru obrázků (~4 h 54 min) a mezitím používá čistou vektorovou siluetu `Pose`.
+
+### Opraveno
+- **Zachování pozice scrollu v knihovně cviků (`Library.tsx`)**:
+  - Seznam katalogu cviků zůstává při otevření detailu cviku namountovaný pod překryvnou vrstvou (`detailOverlay`) s `removeClippedSubviews={false}`.
+  - Návrat z detailu tlačítkem `< Knihovna` i gestem zpět (`Modal.onRequestClose` / `BackHandler`) tak nyní vrátí uživatele přesně na místo v katalogu, odkud cvik otevřel, včetně zachovaného hledání a filtrů.
+
 ## [0.6.0] - 2026-12-21
 
 ### Přidáno

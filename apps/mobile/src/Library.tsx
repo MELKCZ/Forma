@@ -3,6 +3,7 @@ import {
   BackHandler,
   FlatList,
   InteractionManager,
+  Keyboard,
   Modal,
   Pressable,
   ScrollView,
@@ -617,6 +618,7 @@ export default function Library({ all, onClose, onPick, initial }: LibraryProps)
 
   const openDetail = useCallback(
     (rawName: string) => {
+      Keyboard.dismiss();
       const resolved = resolveExercise(rawName);
       const targetName = resolved?.name ?? rawName.trim();
       setDetailName(targetName);
@@ -1017,8 +1019,12 @@ export default function Library({ all, onClose, onPick, initial }: LibraryProps)
       }}
     >
       <SafeAreaView style={s.safe} edges={['top', 'bottom']}>
-        {detailName === null ? (
-          <View style={s.container}>
+        <View style={s.stage}>
+          <View
+            style={s.container}
+            pointerEvents={detailName !== null ? 'none' : 'auto'}
+            importantForAccessibility={detailName !== null ? 'no-hide-descendants' : 'auto'}
+          >
             <View style={s.topBar}>
               <Pressable onPress={onClose} hitSlop={10} style={s.backPill}>
                 <Text style={s.backPillTxt}>‹ Zavřít</Text>
@@ -1115,7 +1121,7 @@ export default function Library({ all, onClose, onPick, initial }: LibraryProps)
               initialNumToRender={6}
               maxToRenderPerBatch={6}
               windowSize={5}
-              removeClippedSubviews
+              removeClippedSubviews={false}
               ListEmptyComponent={
                 <View style={s.emptyBox}>
                   <Text style={s.emptyTitle}>Žádný cvik neodpovídá filtru</Text>
@@ -1136,8 +1142,8 @@ export default function Library({ all, onClose, onPick, initial }: LibraryProps)
               }
             />
           </View>
-        ) : (
-          <View style={s.container}>
+          {detailName !== null ? (
+            <View style={s.detailOverlay}>
             <View style={s.topBar}>
               <Pressable onPress={() => { handleBack(); }} hitSlop={10} style={s.backPill}>
                 <Text style={s.backPillTxt}>‹ Knihovna</Text>
@@ -1486,8 +1492,9 @@ export default function Library({ all, onClose, onPick, initial }: LibraryProps)
                 </Pressable>
               </View>
             ) : null}
-          </View>
-        )}
+            </View>
+          ) : null}
+        </View>
       </SafeAreaView>
     </Modal>
   );
@@ -1495,7 +1502,18 @@ export default function Library({ all, onClose, onPick, initial }: LibraryProps)
 
 const makeStyles = (theme: AppTheme) => StyleSheet.create({
   safe: { flex: 1, backgroundColor: theme.bg },
+  stage: { flex: 1, position: 'relative' },
   container: { flex: 1, backgroundColor: theme.bg },
+  detailOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: theme.bg,
+    zIndex: 20,
+    elevation: 20,
+  },
   rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
 
   topBar: {
