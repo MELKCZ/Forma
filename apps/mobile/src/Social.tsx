@@ -34,11 +34,13 @@ import {
   flushPendingCloudDeletes,
   getProfilesByIds,
   isCloudConfigured,
+  isCloudMediaUri,
   listOwnCloudWorkouts,
   pruneOwnCloudPhotos,
   publishWorkoutToCloud,
   sendFriendRequestByHandle,
   toggleCloudReaction,
+  uploadPhotoToCloud,
   type CloudCommentRecord,
   type CloudWorkoutRecord,
   type PublicProfile,
@@ -177,12 +179,14 @@ const isOwnPhoto = (uri: unknown): uri is string => {
 };
 const isRenderablePhoto = (uri: unknown): uri is string => {
   if (typeof uri !== 'string') return false;
+  if (isCloudMediaUri(uri)) return true;
   if (/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(uri)) return true;
   if (!uri.startsWith('file://')) return false;
   if (uri.includes('..') || uri.includes('?') || uri.includes('#')) return false;
   const cacheRoot = friendPhotoCacheRoot();
   return uri.startsWith(docRoot()) || (Boolean(cacheRoot) && uri.startsWith(cacheRoot));
 };
+const isAllowedWorkoutPhoto = (uri: unknown): uri is string => isCloudMediaUri(uri) || isOwnPhoto(uri);
 const parseSettings = (raw?: string): WorkoutSettings | null => {
   if (!raw) return null;
   try {
@@ -192,7 +196,7 @@ const parseSettings = (raw?: string): WorkoutSettings | null => {
     return {
       v: 1,
       text: typeof d.text === 'string' ? d.text : undefined,
-      photo: isOwnPhoto(d.photo) ? d.photo : undefined,
+      photo: isAllowedWorkoutPhoto(d.photo) ? d.photo : undefined,
       durationMin:
         typeof d.durationMin === 'number' && Number.isFinite(d.durationMin)
           ? Math.max(1, Math.round(d.durationMin))
@@ -516,6 +520,21 @@ export function Finish({
   const parsedDuration = Math.max(1, parseInt(durationText.replace(/[^0-9]/g, ''), 10) || defaultMin);
 
   const savePickedUri = (srcUri: string, rawName = 'photo.jpg') => {
+    if (isCloudConfigured() && cloudSession) {
+      setBusy(true);
+      void uploadPhotoToCloud(srcUri, 'workout', visibility)
+        .then((r2Url) => setPhoto(r2Url))
+        .catch(() => {
+          const rawExt = (rawName.split('.').pop() ?? 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '');
+          const ext = ['jpg', 'jpeg', 'png', 'webp', 'heic'].includes(rawExt) ? rawExt : 'jpg';
+          const fileName = `forma_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+          const dst = new File(Paths.document, fileName);
+          new File(srcUri).copy(dst);
+          if (isOwnPhoto(dst.uri)) setPhoto(dst.uri);
+        })
+        .finally(() => setBusy(false));
+      return;
+    }
     const rawExt = (rawName.split('.').pop() ?? 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '');
     const ext = ['jpg', 'jpeg', 'png', 'webp', 'heic'].includes(rawExt) ? rawExt : 'jpg';
     const fileName = `forma_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
@@ -572,7 +591,7 @@ export function Finish({
       const payload: WorkoutSettings = {
         v: 1,
         text: publicText.trim() || undefined,
-        photo: isOwnPhoto(photo) ? photo : undefined,
+        photo: isAllowedWorkoutPhoto(photo) ? photo : undefined,
         durationMin: parsedDuration,
         category,
         difficulty: difficultyLabel(difficultyNum),
@@ -678,7 +697,7 @@ export function Finish({
                   </Pressable>
                 ) : null}
               </View>
-              {isOwnPhoto(photo) ? (
+              {isAllowedWorkoutPhoto(photo) ? (
                 <Image source={{ uri: photo }} style={s.photoPreview} resizeMode="cover" />
               ) : null}
               <View style={{ flexDirection: 'row', gap: 8 }}>
@@ -826,7 +845,7 @@ function FeedInner({
         displayName: typeof o.displayName === 'string' && o.displayName.trim() ? o.displayName : 'Můj profil',
         bio: typeof o.bio === 'string' ? o.bio : '',
         avatarStyle: typeof o.avatarStyle === 'string' ? o.avatarStyle : 'lime',
-        avatarUri: isOwnPhoto(o.avatarUri) ? o.avatarUri : undefined,
+        avatarUri: isAllowedWorkoutPhoto(o.avatarUri) ? o.avatarUri : undefined,
       };
     } catch {
       return { handle: 'atlet_cz', displayName: 'Můj profil', bio: '', avatarStyle: 'lime', avatarUri: undefined as string | undefined };
@@ -965,10 +984,20 @@ function FeedInner({
             try {
               const sets = snapshotAll.filter((st) => st.kind === 'set' && st.session === w.id);
               const moves = uniqMoves([...(cfg.moves ?? w.moves ?? []), ...sets.map((st) => st.name)]);
-              const compressedB64 = cfg.photo
-                ? await compressPhotoForCloud(cfg.photo, 640, 68)
-                : undefined;
-              const cloudMoves = encodeMovesWithPhoto(moves, compressedB64, 72);
+              let photoUrl: string | undefined;
+              if (cfg.photo) {
+                if (isCloudMediaUri(cfg.photo)) photoUrl = cfg.photo;
+                else if (cfg.photo.startsWith('file://')) {
+                  photoUrl = await uploadPhotoToCloud(cfg.photo, 'workout', cfg.visibility).catch(() => undefined);
+                }
+              }
+              const cloudMoves = photoUrl
+                ? moves
+                : encodeMovesWithPhoto(
+                    moves,
+                    cfg.photo ? await compressPhotoForCloud(cfg.photo, 640, 68) : undefined,
+                    72,
+                  );
               const newId = await publishWorkoutToCloud({
                 title: w.name,
                 day: w.day,
@@ -980,13 +1009,14 @@ function FeedInner({
                 difficulty_num: cfg.difficultyNum,
                 public_text: cfg.text,
                 moves_json: cloudMoves,
+                photo_url: photoUrl ?? null,
                 visibility: cfg.visibility,
               });
               if (newId) {
                 await save({
                   ...base,
                   kind: 'workout',
-                  settings: JSON.stringify({ ...cfg, cloudId: newId }),
+                  settings: JSON.stringify({ ...cfg, ...(photoUrl ? { photo: photoUrl } : {}), cloudId: newId }),
                 }).catch(() => {});
                 ownCloudRows.push({
                   id: newId,
@@ -1180,10 +1210,20 @@ function FeedInner({
     setSharingId(p.workout.id);
     try {
       const cfg: WorkoutSettings = p.cfg ?? { v: 1 };
-      const compressedB64 = cfg.photo
-        ? await compressPhotoForCloud(cfg.photo, 640, 68)
-        : undefined;
-      const cloudMoves = encodeMovesWithPhoto(p.moves, compressedB64, 72);
+      let photoUrl: string | undefined;
+      if (cfg.photo) {
+        if (isCloudMediaUri(cfg.photo)) photoUrl = cfg.photo;
+        else if (cfg.photo.startsWith('file://')) {
+          photoUrl = await uploadPhotoToCloud(cfg.photo, 'workout', 'friends').catch(() => undefined);
+        }
+      }
+      const cloudMoves = photoUrl
+        ? p.moves
+        : encodeMovesWithPhoto(
+            p.moves,
+            cfg.photo ? await compressPhotoForCloud(cfg.photo, 640, 68) : undefined,
+            72,
+          );
       const cloudId = await publishWorkoutToCloud({
         title: p.workout.name,
         day: p.workout.day,
@@ -1195,13 +1235,19 @@ function FeedInner({
         difficulty_num: cfg.difficultyNum,
         public_text: cfg.text,
         moves_json: cloudMoves,
+        photo_url: photoUrl ?? null,
         visibility: 'friends',
       });
       const { day: _d, created: _c, updated: _u, zone: _z, offset: _o, ...base } = p.workout;
       await save({
         ...base,
         kind: 'workout',
-        settings: JSON.stringify({ ...cfg, visibility: 'friends', ...(cloudId ? { cloudId } : {}) }),
+        settings: JSON.stringify({
+          ...cfg,
+          ...(photoUrl ? { photo: photoUrl } : {}),
+          visibility: 'friends',
+          ...(cloudId ? { cloudId } : {}),
+        }),
       });
       appAlert('Nasdíleno přátelům', `Trénink „${p.workout.name}“ teď uvidí tvoji přátelé ve feedu.`);
       void reloadCloud(true);
@@ -1392,12 +1438,14 @@ function FeedInner({
           const author = cloudProfiles[cp.author_id];
           const decodedMoves = decodeCloudMoves(cp.moves_json);
           const friendPhotoUri =
+            (typeof cp.photo_url === 'string' && isCloudMediaUri(cp.photo_url) ? cp.photo_url : undefined) ||
             cachedFeedPhotos[cp.id] ||
             (decodedMoves.photoBase64 && !decodedMoves.photoExpired
               ? `data:image/jpeg;base64,${decodedMoves.photoBase64}`
               : undefined);
           const authorAvatarB64 = extractAvatarFromRarity(author?.rarity_summary);
           const authorAvatarUri =
+            (typeof author?.avatar_url === 'string' && isCloudMediaUri(author.avatar_url) ? author.avatar_url : undefined) ||
             cachedAvatars[cp.author_id] ||
             (authorAvatarB64 ? `data:image/jpeg;base64,${authorAvatarB64}` : undefined);
           return (
@@ -1493,6 +1541,7 @@ function FeedInner({
                               theme={theme}
                               size={30}
                               uri={
+                                (typeof cAuthor?.avatar_url === 'string' && isCloudMediaUri(cAuthor.avatar_url) ? cAuthor.avatar_url : undefined) ||
                                 cachedAvatars[c.author_id] ||
                                 (() => {
                                   const cb64 = extractAvatarFromRarity(cAuthor?.rarity_summary);
@@ -1674,7 +1723,7 @@ function FeedInner({
                 </View>
               </View>
               {p.cfg?.text ? <Text style={s.bodyTxt}>{p.cfg.text}</Text> : null}
-              {isOwnPhoto(p.cfg?.photo) ? <Image source={{ uri: p.cfg.photo }} style={s.feedPhoto} resizeMode="cover" /> : null}
+              {isAllowedWorkoutPhoto(p.cfg?.photo) ? <Image source={{ uri: p.cfg.photo }} style={s.feedPhoto} resizeMode="cover" /> : null}
               <View style={s.statsRow}>
                 <View style={s.statBox}><Text style={s.statVal}>{p.durationMin} min</Text><Text style={s.statLbl}>Délka</Text></View>
                 <View style={s.statBox}><Text style={s.statVal}>{fmtInt(p.volumeKg)} kg</Text><Text style={s.statLbl}>Objem</Text></View>
@@ -1882,7 +1931,8 @@ function FeedInner({
                   uri={
                     detailProfile.handle === localProf.handle
                       ? localProf.avatarUri
-                      : cachedAvatars[detailProfile.id] ||
+                      : (typeof detailProfile.avatar_url === 'string' && isCloudMediaUri(detailProfile.avatar_url) ? detailProfile.avatar_url : undefined) ||
+                        cachedAvatars[detailProfile.id] ||
                         (() => {
                           const db64 = extractAvatarFromRarity(detailProfile.rarity_summary);
                           return db64 ? `data:image/jpeg;base64,${db64}` : undefined;

@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { AppState } from 'react-native';
 import type { Draft, Entry } from '@forma/domain';
 import { attachAvatarToRarity, normalizeCloudHandle } from '@forma/domain/cloudMedia';
+import { mergeJournalRows, type SyncRow } from '@forma/domain/cloudSync';
 import { getDietProfile, type DietProfile } from '@forma/domain/diets';
 import { computeGamification } from '@forma/domain/gamification';
 import {
@@ -26,11 +27,16 @@ import {
   ensureOwnProfileSynced,
   fetchIncomingLiveWorkoutInvites,
   getCloudSession,
+  getCloudStorageUsage,
   getProfilesByIds,
   isCloudConfigured,
+  isCloudMediaUri,
   listFriendships,
+  pullJournalFromCloud,
+  pushJournalToCloud,
   refreshCloudSession,
   type CloudFriendship,
+  type CloudStorageUsage,
   type IncomingWorkoutInvite,
   type PublicProfile,
   type StoredSession,
@@ -80,6 +86,10 @@ export type AppContextValue = {
   cloudProfileHandle: string | null;
   cloudProfileError: string | null;
   cloudProfileSyncing: boolean;
+  cloudSyncing: boolean;
+  cloudLastSyncAt: number | null;
+  cloudSyncError: string | null;
+  storageUsage: CloudStorageUsage | null;
   incomingFriendRequests: IncomingFriendRequest[];
   incomingWorkoutInvites: IncomingWorkoutInvite[];
   inboxCount: number;
@@ -96,6 +106,8 @@ export type AppContextValue = {
   ) => Promise<void>;
   reloadCloudSession: () => Promise<StoredSession | null>;
   syncOwnProfileNow: () => Promise<string | null>;
+  syncJournalNow: () => Promise<void>;
+  refreshStorageUsage: () => Promise<void>;
   refreshInbox: () => Promise<void>;
   refreshWatchSilent: () => Promise<void>;
   connectWatchBluetooth: () => Promise<void>;
@@ -113,6 +125,10 @@ const fallbackValue: AppContextValue = {
   cloudProfileHandle: null,
   cloudProfileError: null,
   cloudProfileSyncing: false,
+  cloudSyncing: false,
+  cloudLastSyncAt: null,
+  cloudSyncError: null,
+  storageUsage: null,
   incomingFriendRequests: [],
   incomingWorkoutInvites: [],
   inboxCount: 0,
@@ -125,6 +141,8 @@ const fallbackValue: AppContextValue = {
   updateProfile: async () => undefined,
   reloadCloudSession: async () => null,
   syncOwnProfileNow: async () => null,
+  syncJournalNow: async () => undefined,
+  refreshStorageUsage: async () => undefined,
   refreshInbox: async () => undefined,
   refreshWatchSilent: async () => undefined,
   connectWatchBluetooth: async () => undefined,
@@ -137,10 +155,16 @@ const AppContext = createContext<AppContextValue>(fallbackValue);
 export function AppProvider({
   all,
   save,
+  listRawForSync,
+  applyRemoteRows,
+  onAfterSync,
   children,
 }: {
   all: Entry[];
   save: (draft: Draft) => Promise<Entry>;
+  listRawForSync?: () => Promise<SyncRow[]>;
+  applyRemoteRows?: (rows: readonly SyncRow[]) => Promise<number>;
+  onAfterSync?: () => Promise<void>;
   children: React.ReactNode;
 }): React.ReactElement {
   const existingPrefs = useMemo(
@@ -175,6 +199,11 @@ export function AppProvider({
   const [cloudProfileHandle, setCloudProfileHandle] = useState<string | null>(null);
   const [cloudProfileError, setCloudProfileError] = useState<string | null>(null);
   const [cloudProfileSyncing, setCloudProfileSyncing] = useState(false);
+  const [cloudSyncing, setCloudSyncing] = useState(false);
+  const [cloudLastSyncAt, setCloudLastSyncAt] = useState<number | null>(null);
+  const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
+  const [storageUsage, setStorageUsage] = useState<CloudStorageUsage | null>(null);
+  const syncBusyRef = useRef(false);
   const [incomingFriendRequests, setIncomingFriendRequests] = useState<IncomingFriendRequest[]>([]);
   const [incomingWorkoutInvites, setIncomingWorkoutInvites] = useState<IncomingWorkoutInvite[]>([]);
   const [inboxLoading, setInboxLoading] = useState(false);
@@ -268,6 +297,66 @@ export function AppProvider({
     return watchSnap?.sourceApp;
   }, [wearables.devices, prefs.selectedWatchKey, prefs.watchAliases, watchSnap?.sourceApp]);
 
+  const refreshStorageUsage = useCallback(async () => {
+    if (!isCloudConfigured() || !cloudSession) {
+      setStorageUsage(null);
+      return;
+    }
+    try {
+      const usage = await getCloudStorageUsage();
+      if (usage) setStorageUsage(usage);
+    } catch {
+      // Offline safe
+    }
+  }, [cloudSession]);
+
+  const syncJournalNow = useCallback(async () => {
+    if (!isCloudConfigured() || !cloudSession || !listRawForSync || !applyRemoteRows) return;
+    if (syncBusyRef.current) return;
+    syncBusyRef.current = true;
+    setCloudSyncing(true);
+    try {
+      const [localRows, pulled] = await Promise.all([
+        listRawForSync(),
+        pullJournalFromCloud(0),
+      ]);
+      const { toApplyLocally, toPushRemotely } = mergeJournalRows(localRows, pulled.entries);
+      if (toPushRemotely.length > 0) {
+        for (let i = 0; i < toPushRemotely.length; i += 200) {
+          await pushJournalToCloud(toPushRemotely.slice(i, i + 200));
+        }
+      }
+      if (toApplyLocally.length > 0) {
+        await applyRemoteRows(toApplyLocally);
+        if (onAfterSync) await onAfterSync();
+      }
+      setCloudLastSyncAt(Date.now());
+      setCloudSyncError(null);
+      void refreshStorageUsage();
+    } catch (err) {
+      setCloudSyncError(err instanceof Error ? err.message : 'Synchronizace se serverem selhala.');
+    } finally {
+      syncBusyRef.current = false;
+      setCloudSyncing(false);
+    }
+  }, [applyRemoteRows, cloudSession, listRawForSync, onAfterSync, refreshStorageUsage]);
+
+  useEffect(() => {
+    if (!isCloudConfigured() || !cloudSession) return;
+    const timer = setTimeout(() => {
+      void syncJournalNow();
+    }, 1800);
+    return () => clearTimeout(timer);
+  }, [all, cloudSession, syncJournalNow]);
+
+  useEffect(() => {
+    if (!isCloudConfigured() || !cloudSession) return;
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') void syncJournalNow();
+    });
+    return () => sub.remove();
+  }, [cloudSession, syncJournalNow]);
+
   const syncOwnProfileNow = useCallback(async (): Promise<string | null> => {
     if (!isCloudConfigured()) return null;
     const session = (await refreshCloudSession()) ?? cloudSession;
@@ -292,7 +381,7 @@ export function AppProvider({
           if (typeof parsed.avatarStyle === 'string' && parsed.avatarStyle.trim()) {
             avatarStyle = parsed.avatarStyle;
           }
-          if (typeof parsed.avatarUri === 'string' && parsed.avatarUri.startsWith('file://')) {
+          if (typeof parsed.avatarUri === 'string' && (parsed.avatarUri.startsWith('file://') || isCloudMediaUri(parsed.avatarUri))) {
             avatarUri = parsed.avatarUri;
           }
         } catch {
@@ -303,7 +392,8 @@ export function AppProvider({
       const displayName = (rawDisplayName || session.email?.split('@')[0] || 'Můj profil').trim();
       const handle = normalizeCloudHandle(rawHandle, displayName || session.email);
       const gami = computeGamification(all, todayIsoLocal());
-      const avatarB64 = avatarUri ? await compressAvatarForCloud(avatarUri) : undefined;
+      const avatarUrl = typeof avatarUri === 'string' && isCloudMediaUri(avatarUri) ? avatarUri : undefined;
+      const avatarB64 = !avatarUrl && avatarUri ? await compressAvatarForCloud(avatarUri) : undefined;
       const raritySummary = attachAvatarToRarity(gami.rarityCounts, avatarB64);
 
       const syncedHandle = await ensureOwnProfileSynced({
@@ -311,6 +401,7 @@ export function AppProvider({
         display_name: displayName.slice(0, 48),
         bio: bio.slice(0, 280),
         avatar_style: avatarStyle,
+        avatar_url: avatarUrl ?? null,
         level: gami.level,
         rarity_summary: raritySummary,
       });
@@ -478,6 +569,10 @@ export function AppProvider({
       cloudProfileHandle,
       cloudProfileError,
       cloudProfileSyncing,
+      cloudSyncing,
+      cloudLastSyncAt,
+      cloudSyncError,
+      storageUsage,
       incomingFriendRequests,
       incomingWorkoutInvites,
       inboxCount,
@@ -490,6 +585,8 @@ export function AppProvider({
       updateProfile,
       reloadCloudSession,
       syncOwnProfileNow,
+      syncJournalNow,
+      refreshStorageUsage,
       refreshInbox,
       refreshWatchSilent,
       connectWatchBluetooth,
@@ -506,6 +603,10 @@ export function AppProvider({
       cloudProfileHandle,
       cloudProfileError,
       cloudProfileSyncing,
+      cloudSyncing,
+      cloudLastSyncAt,
+      cloudSyncError,
+      storageUsage,
       incomingFriendRequests,
       incomingWorkoutInvites,
       inboxCount,
@@ -518,6 +619,8 @@ export function AppProvider({
       updateProfile,
       reloadCloudSession,
       syncOwnProfileNow,
+      syncJournalNow,
+      refreshStorageUsage,
       refreshInbox,
       refreshWatchSilent,
       connectWatchBluetooth,

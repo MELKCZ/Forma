@@ -22,6 +22,7 @@ import {
   getCloudEnvHint,
   getProfilesByIds,
   isCloudConfigured,
+  isCloudMediaUri,
   listFriendships,
   parseFriendInviteHandle,
   removeFriendship,
@@ -83,6 +84,10 @@ export default function Friends({
   const hydrateAvatars = async (profs: PublicProfile[]) => {
     const next: Record<string, string> = {};
     for (const p of profs) {
+      if (typeof p.avatar_url === 'string' && isCloudMediaUri(p.avatar_url)) {
+        next[p.id] = p.avatar_url;
+        continue;
+      }
       const b64 = extractAvatarFromRarity(p.rarity_summary);
       if (!b64) continue;
       const uri = await materializeFriendPhoto(`avatar_${p.id}_${b64.slice(0, 10)}`, b64);

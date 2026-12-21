@@ -29,11 +29,13 @@ import {
   deleteCloudWorkoutsByMatch,
   handleOAuthCallbackUrl,
   isCloudConfigured,
+  isCloudMediaUri,
   parseFriendInviteHandle,
   publishWorkoutToCloud,
   queuePendingCloudDelete,
   sendFriendRequestByHandle,
   sendLiveSessionSignal,
+  uploadPhotoToCloud,
   type IncomingWorkoutInvite,
 } from './cloud';
 import { compressPhotoForCloud } from './photoCache';
@@ -681,14 +683,22 @@ function ShellInner({
                   cloudId?: string;
                 };
                 if (cfg.visibility === 'friends' || cfg.visibility === 'public') {
-                  const compressedB64 = cfg.photo
-                    ? await compressPhotoForCloud(cfg.photo, 640, 68)
-                    : undefined;
-                  const cloudMoves = encodeMovesWithPhoto(
-                    cfg.moves ?? activeWorkout.moves ?? [],
-                    compressedB64,
-                    72,
-                  );
+                  let photoUrl: string | undefined;
+                  if (cfg.photo) {
+                    if (isCloudMediaUri(cfg.photo)) {
+                      photoUrl = cfg.photo;
+                    } else if (cfg.photo.startsWith('file://')) {
+                      photoUrl = await uploadPhotoToCloud(cfg.photo, 'workout', cfg.visibility).catch(() => undefined);
+                    }
+                  }
+                  const cleanMoves = cfg.moves ?? activeWorkout.moves ?? [];
+                  const cloudMoves = photoUrl
+                    ? cleanMoves
+                    : encodeMovesWithPhoto(
+                        cleanMoves,
+                        cfg.photo ? await compressPhotoForCloud(cfg.photo, 640, 68) : undefined,
+                        72,
+                      );
                   const cloudId = await publishWorkoutToCloud({
                     title: name,
                     day: activeWorkout.day,
@@ -700,6 +710,7 @@ function ShellInner({
                     difficulty_num: cfg.difficultyNum,
                     public_text: cfg.text,
                     moves_json: cloudMoves,
+                    photo_url: photoUrl ?? null,
                     visibility: cfg.visibility,
                   });
                   if (cloudId) {
@@ -708,7 +719,7 @@ function ShellInner({
                       kind: 'workout',
                       name,
                       ended: endedTs,
-                      settings: JSON.stringify({ ...cfg, cloudId }),
+                      settings: JSON.stringify({ ...cfg, ...(photoUrl ? { photo: photoUrl } : {}), cloudId }),
                     });
                   }
                 }
@@ -851,7 +862,13 @@ function Body({ store }: { store: Journal }) {
   };
 
   return (
-    <AppProvider all={all} save={saveForProvider}>
+    <AppProvider
+      all={all}
+      save={saveForProvider}
+      listRawForSync={store.listRawForSync}
+      applyRemoteRows={store.applyRemoteRows}
+      onAfterSync={refresh}
+    >
       <DialogProvider>
         <ShellInner store={store} all={all} loaded={loaded} refresh={refresh} />
       </DialogProvider>

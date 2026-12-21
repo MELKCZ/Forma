@@ -232,7 +232,7 @@ export default function Onboarding({
 
   const handleEmailAuth = async () => {
     if (!cloudReady) {
-      setAuthMsg(`Cloud Supabase EU není připojen (${getCloudEnvHint()}).`);
+      setAuthMsg(`Cloudflare API není připojeno (${getCloudEnvHint()}).`);
       return;
     }
     setAuthBusy(true);

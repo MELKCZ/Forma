@@ -17,8 +17,10 @@ import {
   deleteCloudWorkout,
   deleteCloudWorkoutsByMatch,
   isCloudConfigured,
+  isCloudMediaUri,
   publishWorkoutToCloud,
   queuePendingCloudDelete,
+  uploadPhotoToCloud,
 } from './cloud';
 import { compressPhotoForCloud } from './photoCache';
 import Friends from './Friends';
@@ -1054,14 +1056,21 @@ export default function Gym(
                 cloudId?: string;
               };
               if (cfg.visibility === 'friends' || cfg.visibility === 'public') {
-                const compressedB64 = cfg.photo
-                  ? await compressPhotoForCloud(cfg.photo, 640, 68)
-                  : undefined;
-                const cloudMoves = encodeMovesWithPhoto(
-                  cfg.moves ?? activeMoves,
-                  compressedB64,
-                  72,
-                );
+                let photoUrl: string | undefined;
+                if (cfg.photo) {
+                  if (isCloudMediaUri(cfg.photo)) photoUrl = cfg.photo;
+                  else if (cfg.photo.startsWith('file://')) {
+                    photoUrl = await uploadPhotoToCloud(cfg.photo, 'workout', cfg.visibility).catch(() => undefined);
+                  }
+                }
+                const cleanMoves = cfg.moves ?? activeMoves;
+                const cloudMoves = photoUrl
+                  ? cleanMoves
+                  : encodeMovesWithPhoto(
+                      cleanMoves,
+                      cfg.photo ? await compressPhotoForCloud(cfg.photo, 640, 68) : undefined,
+                      72,
+                    );
                 const cloudId = await publishWorkoutToCloud({
                   title: name,
                   day: active.day,
@@ -1073,12 +1082,13 @@ export default function Gym(
                   difficulty_num: cfg.difficultyNum,
                   public_text: cfg.text,
                   moves_json: cloudMoves,
+                  photo_url: photoUrl ?? null,
                   visibility: cfg.visibility,
                 });
                 if (cloudId) {
                   await save({
                     ...toWorkoutDraft(active, { name, ended: endedTs }),
-                    settings: JSON.stringify({ ...cfg, cloudId }),
+                    settings: JSON.stringify({ ...cfg, ...(photoUrl ? { photo: photoUrl } : {}), cloudId }),
                   });
                 }
               }

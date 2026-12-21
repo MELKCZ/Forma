@@ -5,6 +5,7 @@ import Svg, { Circle, Ellipse, Path, Rect } from 'react-native-svg';
 import { foodPhoto } from '@forma/domain/barcode';
 import type { FoodCategory } from '@forma/domain/recipes';
 import { useApp } from './AppContext';
+import { isCloudMediaUri } from './cloud';
 
 function isLocalAppPhoto(uri?: string): boolean {
   if (!uri || !uri.startsWith('file://') || uri.includes('..')) return false;
@@ -150,7 +151,7 @@ export function FoodThumb({
   category: FoodCategory;
   size?: number;
 }): React.ReactElement {
-  const verified = isLocalAppPhoto(image) ? image : foodPhoto(image);
+  const verified = (typeof image === 'string' && isCloudMediaUri(image)) || isLocalAppPhoto(image) ? image : foodPhoto(image);
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
 
@@ -160,7 +161,9 @@ export function FoodThumb({
   }, [verified]);
 
   const radius = Math.round(size * 0.24);
-  const isMealPhoto = Boolean(verified?.includes('/media/meals/') || isLocalAppPhoto(verified));
+  const isMealPhoto = Boolean(
+    verified?.includes('/media/meals/') || isCloudMediaUri(verified) || isLocalAppPhoto(verified),
+  );
   return (
     <View style={[styles.frame, { width: size, height: size, borderRadius: radius }]}>
       <FoodIllustration category={category} size={size} />

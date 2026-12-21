@@ -3,13 +3,13 @@
     "name": "Forma",
     "slug": "forma",
     "scheme": "forma",
-    "version": "0.5.2",
+    "version": "0.6.0",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
     "backgroundColor": "#080A0C",
     "android": {
       "package": "cz.forma.denik",
-      "versionCode": 7,
+      "versionCode": 8,
       "allowBackup": false,
       "blockedPermissions": [
         "android.permission.RECORD_AUDIO",

@@ -3,6 +3,7 @@ import * as SQLite from 'expo-sqlite';
 import * as SecureStore from 'expo-secure-store';
 import * as Crypto from 'expo-crypto';
 import type {Draft,Entry} from '@forma/domain';
+import type {SyncRow} from '@forma/domain/cloudSync';
 import {validate,checkImport} from '@forma/domain/journal';
 
 const keyName='forma.db.key.v1';
@@ -117,7 +118,67 @@ export async function openJournal(){
       checkImport(entries);
       if(await conn.getFirstAsync('SELECT id FROM journal WHERE deleted IS NULL LIMIT 1'))throw Error('Obnova vyžaduje prázdný deník.');
       for(const entry of entries)await record(conn,entry);
-    })))
+    }))),
+    listRawForSync:():Promise<SyncRow[]>=>serial(()=>withDb(async(conn)=>{
+      const rows=await conn.getAllAsync<{id:string;day:string;kind:string;created:number;body:string;deleted:number|null;revision:number}>(
+        'SELECT id,day,kind,created,body,deleted,revision FROM journal',
+      );
+      return rows.map((r)=>{
+        let updated=r.deleted??r.created;
+        try{
+          const parsed=JSON.parse(r.body) as {updated?:unknown};
+          if(typeof parsed?.updated==='number'&&Number.isFinite(parsed.updated)){
+            updated=r.deleted!==null?Math.max(parsed.updated,r.deleted):parsed.updated;
+          }
+        }catch{
+          // fallback to created/deleted
+        }
+        return {
+          id:r.id,
+          day:r.day,
+          kind:r.kind,
+          created:r.created,
+          updated:Math.round(updated),
+          body:r.body,
+          deleted:r.deleted,
+          revision:r.revision,
+        };
+      });
+    })),
+    applyRemoteRows:(rows:readonly SyncRow[]):Promise<number>=>serial(()=>withDb(async(conn)=>{
+      let applied=0;
+      await runTx(conn,async()=>{
+        for(const row of rows){
+          if(!row||!row.id||!row.body)continue;
+          const cur=await conn.getFirstAsync<{body:string;created:number;deleted:number|null}>(
+            'SELECT body,created,deleted FROM journal WHERE id=?',
+            row.id,
+          );
+          let curUpdated=-1;
+          if(cur){
+            curUpdated=cur.deleted??cur.created;
+            try{
+              const parsed=JSON.parse(cur.body) as {updated?:unknown};
+              if(typeof parsed?.updated==='number'&&Number.isFinite(parsed.updated)){
+                curUpdated=cur.deleted!==null?Math.max(parsed.updated,cur.deleted):parsed.updated;
+              }
+            }catch{
+              // ignore
+            }
+            if(row.updated<curUpdated)continue;
+            if(row.updated===curUpdated&&!(row.deleted!==null&&cur.deleted===null))continue;
+          }
+          await conn.runAsync(
+            `INSERT INTO journal(id,day,kind,created,body,deleted,revision) VALUES(?,?,?,?,?,?,1)
+             ON CONFLICT(id) DO UPDATE SET day=excluded.day,kind=excluded.kind,body=excluded.body,deleted=excluded.deleted,revision=revision+1`,
+            row.id,row.day,row.kind,row.created,row.body,row.deleted,
+          );
+          await remember(conn,row.id);
+          applied+=1;
+        }
+      });
+      return applied;
+    })),
   };
 }
 export type Journal=Awaited<ReturnType<typeof openJournal>>;

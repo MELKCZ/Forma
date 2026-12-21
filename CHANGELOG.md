@@ -2,6 +2,20 @@
 
 Všechny významné změny v aplikaci **Forma** jsou zaznamenávány v tomto souboru.
 
+## [0.6.0] - 2026-12-21
+
+### Přidáno
+- **Kompletní backend na Cloudflare Workers + D1 + R2 (`services/cf-api/`)**:
+  - Přihlášení (e-mail + heslo přes PBKDF2-SHA256 / HS256 JWT + Google OAuth2 callback) plně bez Supabase.
+  - **Cloudflare R2 (`forma-media`, 10 GB zdarma)** pro všechny fotky (tréninky, profilovky, galerie pokroku, jídla) s HMAC capability tokenem (`?k=`) a bezpečnostním stropem 9,5 GB / 4 MB na fotku.
+  - **Cloudflare D1 (`forma-db`)** pro obousměrnou synchronizaci celého deníku (`/v1/journal/pull`, `/v1/journal/push` s LWW řešením konfliktů) i sociální vrstvu (profily, přátelé, feed, komentáře, lajky, živé společné tréninky).
+- **Nový čistý modul `packages/domain/cloudSync.ts`** + testy `tests/cloud_sync.test.mjs` (`mergeJournalRows`, `isAllowedCloudMediaUrl`, `extractCloudMediaId`, `formatStorageBytes`).
+- **Správa účtu a úložiště v `Settings.tsx`**: přímé přihlášení/registrace e-mailem i Googlem, stav D1 synchronizace + tlačítko *Synchronizovat vše teď* a ukazatel využití R2 úložiště z 10 GB.
+
+### Změněno
+- `apps/mobile/src/cloud.ts` kompletně převeden ze Supabase na `EXPO_PUBLIC_CLOUDFLARE_API_URL`.
+- `Social.tsx`, `Profile.tsx`, `Editor.tsx`, `FoodIllustration.tsx`, `Friends.tsx`, `Gym.tsx` a `Shell.tsx` ukládají a načítají fotky přímo z Cloudflare R2 (v telefonu zůstává jen lehká offline záchrana pro posilovnu bez signálu).
+
 ## [0.5.2] - 2026-12-20
 
 ### Přidáno

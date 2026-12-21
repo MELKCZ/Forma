@@ -1,0 +1,16 @@
+name = "forma-api"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+[vars]
+APP_REDIRECT_URI = "forma://auth-callback"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "forma-db"
+database_id = "fdef3550-f589-4d43-9d8f-fa5db2e56a88"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "MEDIA"
+bucket_name = "forma-media"

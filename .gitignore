@@ -13,6 +13,8 @@ Forma.apk
 .env*
 !apps/mobile/.env.example
 .local/
+.wrangler/
+.dev.vars
 research_notes/
 reports/
 docs/03-environment-setup.md

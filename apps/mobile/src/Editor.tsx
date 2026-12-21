@@ -18,6 +18,7 @@ import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as ImagePicker from 'expo-image-picker';
 import { File, Paths } from 'expo-file-system';
 import type { Draft, Entry, ScreenProps } from '@forma/domain';
+import { isCloudConfigured, uploadPhotoToCloud } from './cloud';
 import { predictFoodNutrition, type FoodPrediction } from '@forma/domain/foodEstimate';
 import { parseInput, validate } from '@forma/domain/journal';
 import {
@@ -145,7 +146,7 @@ function Segment<T extends string>({
 }
 
 export default function Editor({ initial, day, history, save, remove, close }: Props) {
-  const { prefs, theme, updatePrefs, t } = useApp();
+  const { prefs, theme, updatePrefs, cloudSession, t } = useApp();
   const s = useMemo(() => makeStyles(theme), [theme]);
 
   const mealCategories = useMemo(
@@ -208,6 +209,21 @@ export default function Editor({ initial, day, history, save, remove, close }: P
   const camRef = useRef<CameraView | null>(null);
 
   const saveFoodPhotoUri = (srcUri: string, rawName = 'food.jpg') => {
+    if (isCloudConfigured() && cloudSession) {
+      setBusy(true);
+      void uploadPhotoToCloud(srcUri, 'food', 'private')
+        .then((r2Url) => setFoodImage(r2Url))
+        .catch(() => {
+          const rawExt = (rawName.split('.').pop() ?? 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '');
+          const ext = ['jpg', 'jpeg', 'png', 'webp', 'heic'].includes(rawExt) ? rawExt : 'jpg';
+          const fileName = `forma_food_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.${ext}`;
+          const dst = new File(Paths.document, fileName);
+          new File(srcUri).copy(dst);
+          setFoodImage(dst.uri);
+        })
+        .finally(() => setBusy(false));
+      return;
+    }
     const rawExt = (rawName.split('.').pop() ?? 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '');
     const ext = ['jpg', 'jpeg', 'png', 'webp', 'heic'].includes(rawExt) ? rawExt : 'jpg';
     const fileName = `forma_food_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.${ext}`;

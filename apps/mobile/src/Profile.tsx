@@ -20,7 +20,14 @@ import type { Draft, Entry } from '@forma/domain';
 import { attachAvatarToRarity, isValidCloudHandle } from '@forma/domain/cloudMedia';
 import { computeGamification, levelRankTitle } from '@forma/domain/gamification';
 import { useApp } from './AppContext';
-import { buildFriendInviteUrl, isCloudConfigured, upsertOwnProfile } from './cloud';
+import {
+  buildFriendInviteUrl,
+  deletePhotoFromCloud,
+  isCloudConfigured,
+  isCloudMediaUri,
+  uploadPhotoToCloud,
+  upsertOwnProfile,
+} from './cloud';
 import { AppIcon } from './icons';
 import { BlurTargetProvider, hexToRgba, LiquidSegmentControl, SpringPressable, SurfaceCard } from './Motion';
 import { compressAvatarForCloud } from './photoCache';
@@ -42,7 +49,7 @@ type LocalProfile = {
 
 const docRoot = (): string => (Paths.document.uri.endsWith('/') ? Paths.document.uri : `${Paths.document.uri}/`);
 const isOwnPhoto = (uri: unknown): uri is string =>
-  typeof uri === 'string' && uri.startsWith(docRoot()) && !uri.includes('..');
+  typeof uri === 'string' && (isCloudMediaUri(uri) || (uri.startsWith(docRoot()) && !uri.includes('..')));
 
 function parseProfile(raw?: string): LocalProfile {
   if (!raw) return { handle: 'atlet_cz', displayName: 'Můj profil', bio: '', avatarStyle: 'ice', photos: [] };
@@ -156,12 +163,14 @@ export default function Profile({
       let cloudError: string | null = null;
       if (isCloudConfigured() && cloudSession) {
         try {
-          const avatarB64 = validAvatar ? await compressAvatarForCloud(validAvatar) : undefined;
+          const avatarUrl = typeof validAvatar === 'string' && isCloudMediaUri(validAvatar) ? validAvatar : undefined;
+          const avatarB64 = !avatarUrl && validAvatar ? await compressAvatarForCloud(validAvatar) : undefined;
           await upsertOwnProfile({
             handle: cleanHandle,
             display_name: cleanName,
             bio: payload.bio,
             avatar_style: avatarStyle,
+            avatar_url: avatarUrl ?? null,
             level: gami.level,
             rarity_summary: attachAvatarToRarity(gami.rarityCounts, avatarB64),
           });
@@ -193,6 +202,25 @@ export default function Profile({
   };
 
   const addPhotoFromUri = (srcUri: string, rawName = 'progress.jpg', target: 'progress' | 'avatar' = photoTarget) => {
+    if (isCloudConfigured() && cloudSession) {
+      setBusy(true);
+      const kind = target === 'avatar' ? 'avatar' : 'progress';
+      const vis = target === 'avatar' ? 'public' : 'private';
+      void uploadPhotoToCloud(srcUri, kind, vis)
+        .then((r2Url) => {
+          if (target === 'avatar') {
+            setAvatarUri(r2Url);
+            void persistProfile(photos, false, r2Url);
+          } else {
+            const next = [{ id: `r2_${Date.now()}`, uri: r2Url, day: today }, ...photos].slice(0, 100);
+            setPhotos(next);
+            void persistProfile(next, false, avatarUri);
+          }
+        })
+        .catch(() => appAlert('Nahrání selhalo', 'Fotku se nepodařilo uložit na Cloudflare R2. Zkontroluj internet.'))
+        .finally(() => setBusy(false));
+      return;
+    }
     const rawExt = (rawName.split('.').pop() ?? 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '');
     const ext = ['jpg', 'jpeg', 'png', 'webp', 'heic'].includes(rawExt) ? rawExt : 'jpg';
     const prefix = target === 'avatar' ? 'forma_avatar' : 'forma_prog';
@@ -254,11 +282,17 @@ export default function Profile({
   };
 
   const promptAddPhoto = () => {
-    appAlert('Přidat fotku pokroku', 'Fotky zůstávají jen v tvém zařízení.', [
-      { text: 'Zrušit', style: 'cancel' },
-      { text: 'Vyfotit', onPress: () => void openCamera('progress') },
-      { text: 'Z galerie', onPress: () => void pickGalleryPhoto('progress') },
-    ]);
+    appAlert(
+      'Přidat fotku pokroku',
+      isCloudConfigured() && cloudSession
+        ? 'Fotka se nahraje přímo na server Cloudflare R2 (10 GB) a nebude zabírat místo v telefonu.'
+        : 'Přihlas se v Nastavení → Účet pro ukládání fotek na Cloudflare R2.',
+      [
+        { text: 'Zrušit', style: 'cancel' },
+        { text: 'Vyfotit', onPress: () => void openCamera('progress') },
+        { text: 'Z galerie', onPress: () => void pickGalleryPhoto('progress') },
+      ],
+    );
   };
 
   const promptChangeAvatar = () => {
@@ -272,18 +306,27 @@ export default function Profile({
         text: 'Odebrat',
         style: 'destructive',
         onPress: () => {
+          const old = avatarUri;
           setAvatarUri(undefined);
+          if (isCloudMediaUri(old)) void deletePhotoFromCloud(old).catch(() => {});
           void persistProfile(photos, false, undefined);
         },
       });
     }
-    appAlert('Profilová fotka', 'Profilovka se ukládá soukromě v tvém telefonu.', btns);
+    appAlert(
+      'Profilová fotka',
+      isCloudConfigured() && cloudSession
+        ? 'Profilovka se uloží na server Cloudflare R2.'
+        : 'Profilovka se ukládá lokálně.',
+      btns,
+    );
   };
 
   const deletePhoto = (item: ProgressPhoto) => {
     const next = photos.filter((p) => p.id !== item.id);
     setPhotos(next);
     setPreviewPhoto(null);
+    if (isCloudMediaUri(item.uri)) void deletePhotoFromCloud(item.uri).catch(() => {});
     void persistProfile(next, false);
   };
 

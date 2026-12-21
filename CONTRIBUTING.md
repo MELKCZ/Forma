@@ -32,6 +32,6 @@ git diff --check
 
 ## 4. Bezpečnost — NIKDY necommituj
 - `apps/mobile/.env.local` nebo jakýkoli jiný `.env` s klíči
-- `*.jks`, `*.keystore`, tokeny, hesla, `service_role` klíče
+- `*.jks`, `*.keystore`, tokeny, hesla, `JWT_SECRET`, `GOOGLE_CLIENT_SECRET`, `.dev.vars`, `.wrangler/`
 - `*.apk`, `*.aab`, `*.db*`
 - osobní data, fotky uživatelů ani exporty záloh `.forma`

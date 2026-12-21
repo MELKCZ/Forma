@@ -27,9 +27,18 @@ import {
   type VisibilitySettings,
   type WeightUnit,
 } from '@forma/domain/preferences';
+import { formatStorageBytes, R2_FREE_QUOTA_BYTES } from '@forma/domain/cloudSync';
+import { Linking } from 'react-native';
 import { switchAppIcon } from './appIcon';
 import { useApp } from './AppContext';
-import { getCloudEnvHint, isCloudConfigured, signOutCloud } from './cloud';
+import {
+  getCloudEnvHint,
+  getGoogleOAuthUrl,
+  isCloudConfigured,
+  signInWithEmail,
+  signOutCloud,
+  signUpWithEmail,
+} from './cloud';
 import AiAssistantModal from './AiAssistantModal';
 import { calcMuscleRecovery } from '@forma/domain/recovery';
 import { exercises } from './exercises';
@@ -95,12 +104,23 @@ export default function Settings({
     cloudProfileHandle,
     cloudProfileError,
     cloudProfileSyncing,
+    cloudSyncing,
+    cloudLastSyncAt,
+    cloudSyncError,
+    storageUsage,
     syncOwnProfileNow,
+    syncJournalNow,
+    refreshStorageUsage,
     updatePrefs,
     updateProfile,
     reloadCloudSession,
     t,
   } = useApp();
+  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authMsg, setAuthMsg] = useState('');
   const s = useMemo(() => makeStyles(theme), [theme]);
   const blurRef = useRef<View | null>(null);
   const [section, setSection] = useState<SettingsSection>('menu');
@@ -194,8 +214,8 @@ export default function Settings({
       icon: 'user',
       color: theme.accent,
       title: 'Účet a cloud',
-      sub: cloudSession ? `Přihlášen: ${cloudSession.email ?? 'Google / Email'}` : 'Přihlášení, Supabase EU a soukromí',
-      keywords: 'ucet login google email odhlasit supabase cloud soukromi pratele profil',
+      sub: cloudSession ? `Přihlášen: ${cloudSession.email ?? 'Cloudflare'}` : 'Cloudflare EU · D1 + R2 (10 GB)',
+      keywords: 'ucet login google email odhlasit cloudflare r2 d1 sync soukromi pratele profil uloziste',
     },
     {
       id: 'health',
@@ -349,19 +369,66 @@ export default function Settings({
 
           {section === 'account' && (
             <View style={s.card}>
-              <Text style={s.cardTitle}>Stav účtu (Supabase EU)</Text>
+              <Text style={s.cardTitle}>Účet a cloud (Cloudflare EU · D1 + R2)</Text>
               <Text style={s.muted}>
                 {cloudSession
                   ? `Přihlášený účet: ${cloudSession.email ?? cloudSession.user_id}`
                   : isCloudConfigured()
-                    ? 'Cloud Supabase EU je aktivní. Přihlas se přes Google nebo e-mail v dotazníku.'
-                    : `Offline režim. Nastav ${getCloudEnvHint()} pro cloud.`}
+                    ? 'Cloudflare backend je aktivní. Přihlas se nebo založ účet pro ukládání všech dat a fotek na server.'
+                    : `Offline režim. Nastav ${getCloudEnvHint()} pro Cloudflare cloud.`}
               </Text>
               <Text style={s.muted}>
-                Soukromý šifrovaný deník (jídla, výška, váha, fotky pokroku a soukromé poznámky) zůstává vždy jen v telefonu.
+                Všechna tvoje data (tréninky, série, jídla, spánek, měření, nastavení) se zálohují do Cloudflare D1 a fotky přímo do Cloudflare R2 (10 GB). V telefonu zůstává jen lehká offline záchrana pro posilovnu bez signálu.
               </Text>
               {cloudSession ? (
                 <>
+                  {(() => {
+                    const used = storageUsage?.bucketBytes ?? storageUsage?.userBytes ?? 0;
+                    const quota = storageUsage?.quotaBytes ?? R2_FREE_QUOTA_BYTES;
+                    const pct = Math.min(100, Math.round((used / Math.max(1, quota)) * 100));
+                    return (
+                      <View
+                        style={{
+                          backgroundColor: theme.surfaceSubtle,
+                          borderWidth: 1,
+                          borderColor: theme.border,
+                          borderRadius: 12,
+                          padding: 11,
+                          gap: 6,
+                        }}
+                      >
+                        <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <Text style={[s.muted, { color: theme.text, fontWeight: '800' }]}>Úložiště fotek R2</Text>
+                          <Text style={[s.muted, { color: theme.accent, fontWeight: '800' }]}>
+                            {formatStorageBytes(used)} / {formatStorageBytes(quota)} ({pct} %)
+                          </Text>
+                        </View>
+                        <View style={{ height: 6, borderRadius: 3, backgroundColor: theme.border, overflow: 'hidden' }}>
+                          <View style={{ width: `${Math.max(2, pct)}%`, height: '100%', backgroundColor: theme.accent }} />
+                        </View>
+                        <Text style={s.muted}>
+                          {storageUsage ? `Tvých fotek na serveru: ${storageUsage.userCount} (${formatStorageBytes(storageUsage.userBytes)})` : 'Načítám využití…'}
+                        </Text>
+                      </View>
+                    );
+                  })()}
+                  <Text
+                    style={[
+                      s.muted,
+                      {
+                        color: cloudSyncError ? theme.danger : theme.recoveryFresh,
+                        fontWeight: '700',
+                      },
+                    ]}
+                  >
+                    {cloudSyncing
+                      ? 'Synchronizuji celý deník s Cloudflare D1…'
+                      : cloudSyncError
+                        ? `Chyba synchronizace: ${cloudSyncError}`
+                        : cloudLastSyncAt
+                          ? `Deník synchronizován (${new Date(cloudLastSyncAt).toLocaleTimeString('cs-CZ', { hour: '2-digit', minute: '2-digit' })})`
+                          : 'Připraveno k synchronizaci deníku.'}
+                  </Text>
                   <Text
                     style={[
                       s.muted,
@@ -378,28 +445,23 @@ export default function Settings({
                         : 'Veřejný profil zatím není zapsán v cloudu.'}
                   </Text>
                   <Pressable
-                    disabled={cloudProfileSyncing}
+                    disabled={cloudSyncing}
                     onPress={() =>
-                      void syncOwnProfileNow()
-                        .then((h) => {
-                          if (h) appAlert('Hotovo', `Veřejný profil @${h} je synchronizovaný v cloudu.`);
-                        })
-                        .catch((err) =>
-                          appAlert('Synchronizace selhala', err instanceof Error ? err.message : 'Zkus to znovu.'),
-                        )
+                      void Promise.all([syncJournalNow(), refreshStorageUsage(), syncOwnProfileNow().catch(() => null)])
+                        .then(() => appAlert('Hotovo', 'Deník, profil i využití R2 úložiště jsou aktualizované.'))
                     }
-                    style={[s.actionBtn, cloudProfileSyncing && { opacity: 0.55 }]}
+                    style={[s.actionBtn, cloudSyncing && { opacity: 0.55 }]}
                   >
                     <AppIcon name="refresh" size={16} color={theme.accent} />
                     <Text style={s.actionTxt}>
-                      {cloudProfileSyncing ? 'Synchronizuji profil…' : 'Synchronizovat profil do cloudu'}
+                      {cloudSyncing ? 'Synchronizuji…' : 'Synchronizovat vše teď'}
                     </Text>
                   </Pressable>
                   <Pressable
                     onPress={() => {
                       void signOutCloud()
                         .then(() => reloadCloudSession())
-                        .then(() => appAlert('Odhlášeno', 'Lokální šifrovaný deník zůstává nedotčen.'));
+                        .then(() => appAlert('Odhlášeno', 'Odhlášeno z Cloudflare účtu.'));
                     }}
                     style={[s.actionBtn, { backgroundColor: theme.dangerBg, borderColor: theme.dangerBorder }]}
                   >
@@ -408,16 +470,78 @@ export default function Settings({
                   </Pressable>
                 </>
               ) : (
-                <Pressable
-                  onPress={() => {
-                    close();
-                    openOnboarding();
-                  }}
-                  style={s.actionBtn}
-                >
-                  <AppIcon name="mail" size={16} color={theme.accent} />
-                  <Text style={s.actionTxt}>Přihlásit se e-mailem nebo Googlem</Text>
-                </Pressable>
+                <View style={{ gap: 10 }}>
+                  <SegmentRow<'login' | 'register'>
+                    label=""
+                    value={authMode}
+                    onSelect={(v) => { setAuthMode(v); setAuthMsg(''); }}
+                    options={[
+                      { value: 'login', label: 'Přihlásit se' },
+                      { value: 'register', label: 'Nový účet' },
+                    ]}
+                    theme={theme}
+                    styles={s}
+                  />
+                  <TextInput
+                    value={authEmail}
+                    onChangeText={setAuthEmail}
+                    placeholder="E-mail"
+                    placeholderTextColor={theme.textDim}
+                    autoCapitalize="none"
+                    keyboardType="email-address"
+                    style={s.searchBox}
+                  />
+                  <TextInput
+                    value={authPassword}
+                    onChangeText={setAuthPassword}
+                    placeholder="Heslo (min. 8 znaků)"
+                    placeholderTextColor={theme.textDim}
+                    secureTextEntry
+                    style={s.searchBox}
+                  />
+                  {Boolean(authMsg) && (
+                    <Text style={[s.muted, { color: theme.danger, fontWeight: '700' }]}>{authMsg}</Text>
+                  )}
+                  <Pressable
+                    disabled={authBusy || !isCloudConfigured()}
+                    onPress={() => {
+                      setAuthBusy(true);
+                      setAuthMsg('');
+                      const fn =
+                        authMode === 'register'
+                          ? signUpWithEmail(authEmail, authPassword).then(() => undefined)
+                          : signInWithEmail(authEmail, authPassword).then(() => undefined);
+                      void fn
+                        .then(() => reloadCloudSession())
+                        .then(() => {
+                          setAuthPassword('');
+                          appAlert('Přihlášeno', 'Všechna data i fotky se teď synchronizují s Cloudflare (D1 + R2).');
+                        })
+                        .catch((err) => setAuthMsg(err instanceof Error ? err.message : 'Přihlášení selhalo.'))
+                        .finally(() => setAuthBusy(false));
+                    }}
+                    style={[s.actionBtn, (authBusy || !isCloudConfigured()) && { opacity: 0.55 }]}
+                  >
+                    <AppIcon name="mail" size={16} color={theme.accent} />
+                    <Text style={s.actionTxt}>
+                      {authBusy ? 'Pracuji…' : authMode === 'register' ? 'Vytvořit účet na Cloudflare' : 'Přihlásit e-mailem'}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    disabled={!isCloudConfigured()}
+                    onPress={() => {
+                      try {
+                        void Linking.openURL(getGoogleOAuthUrl());
+                      } catch (err) {
+                        setAuthMsg(err instanceof Error ? err.message : 'Google přihlášení není nastaveno.');
+                      }
+                    }}
+                    style={[s.actionBtn, !isCloudConfigured() && { opacity: 0.55 }]}
+                  >
+                    <AppIcon name="globe" size={16} color={theme.text} />
+                    <Text style={s.actionTxt}>Pokračovat přes Google</Text>
+                  </Pressable>
+                </View>
               )}
             </View>
           )}
