@@ -42,6 +42,25 @@ function errRes(message: string, status = 400, code?: string): Response {
   return json({ error: message, message, ...(code ? { code } : {}) }, status);
 }
 
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function htmlRes(html: string, status = 200): Response {
+  return new Response(html, {
+    status,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+    },
+  });
+}
+
 async function readJson<T>(req: Request): Promise<T> {
   const txt = await req.text();
   if (!txt.trim()) return {} as T;
@@ -206,7 +225,13 @@ async function handleRequest(req: Request, env: Env): Promise<Response> {
   const origin = url.origin;
 
   if (path === '/health' && req.method === 'GET') {
-    return json({ ok: true, service: 'forma-api', storage: 'cloudflare-d1-r2', quotaBytes: R2_FREE_QUOTA_BYTES });
+    return json({
+      ok: true,
+      service: 'forma-api',
+      storage: 'cloudflare-d1-r2',
+      quotaBytes: R2_FREE_QUOTA_BYTES,
+      googleOAuthConfigured: Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET),
+    });
   }
 
   // ---------------- AUTH ----------------
@@ -303,8 +328,8 @@ async function handleRequest(req: Request, env: Env): Promise<Response> {
 
   if (path === '/v1/auth/google/start' && req.method === 'GET') {
     if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) {
-      return errRes(
-        'Google OAuth ještě není nastaven na serveru. Přihlas se zatím e-mailem a heslem.',
+      return htmlRes(
+        `<!doctype html><html lang="cs"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Forma · Google přihlášení</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#080a0c;color:#f3f6fb;font-family:system-ui,-apple-system,sans-serif;padding:24px}.card{max-width:420px;width:100%;background:#12161c;border:1px solid #262d38;border-radius:20px;padding:24px;box-sizing:border-box}h1{margin:0 0 10px;font-size:20px}p{margin:0 0 12px;color:#aab4c0;line-height:1.5;font-size:14px}code{display:block;background:#0a0d11;border:1px solid #262d38;border-radius:10px;padding:10px;color:#7bcbff;font-size:12px;word-break:break-all;margin:10px 0}</style></head><body><div class="card"><h1>Google přihlášení čeká na nastavení</h1><p>Na Cloudflare Workeru <strong>forma-api</strong> ještě nejsou přidané tajné proměnné <code>GOOGLE_CLIENT_ID</code> a <code>GOOGLE_CLIENT_SECRET</code>.</p><p>Redirect URI pro Google Cloud Console:</p><code>${escapeHtml(`${origin}/v1/auth/google/callback`)}</code><p>Po jejich přidání v <strong>Cloudflare → forma-api → Settings → Variables and Secrets</strong> začne přihlášení přes Google fungovat okamžitě bez nového APK.</p></div></body></html>`,
         503,
       );
     }
@@ -376,7 +401,14 @@ async function handleRequest(req: Request, env: Env): Promise<Response> {
       expires_in: String(session.expires_in),
       provider: 'google',
     }).toString();
-    return Response.redirect(`${safeRedirect}#${hash}`, 302);
+    const appDeepLink = `${safeRedirect}#${hash}`;
+    const intentUrl = `intent://auth-callback#${hash};scheme=forma;package=cz.forma.denik;end`;
+    const escapedDeep = escapeHtml(appDeepLink);
+    const escapedIntent = escapeHtml(intentUrl);
+    return htmlRes(
+      `<!doctype html><html lang="cs"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Forma · Přihlášení dokončeno</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#080a0c;color:#f3f6fb;font-family:system-ui,-apple-system,sans-serif;padding:24px}.card{max-width:400px;width:100%;background:#12161c;border:1px solid #262d38;border-radius:20px;padding:24px;text-align:center;box-sizing:border-box}h1{margin:0 0 8px;font-size:21px}p{margin:0 0 18px;color:#aab4c0;font-size:14px;line-height:1.45}.btn{display:block;width:100%;box-sizing:border-box;padding:13px 16px;border-radius:14px;text-decoration:none;font-weight:800;font-size:15px;margin-top:10px}.primary{background:#aef45d;color:#080a0c}.secondary{background:#1b222c;color:#f3f6fb;border:1px solid #2f3846}</style></head><body><div class="card"><h1>Přihlášení přes Google hotovo</h1><p>Pokud se aplikace Forma neotevřela automaticky, klepni na tlačítko níže.</p><a class="btn primary" href="${escapedDeep}">Otevřít aplikaci Forma</a><a class="btn secondary" href="${escapedIntent}">Otevřít přes Android Intent</a></div><script>setTimeout(function(){window.location.href=${JSON.stringify(appDeepLink)};},60);</script></body></html>`,
+      200,
+    );
   }
 
   // ---------------- MEDIA (R2 · 10 GB) ----------------
